@@ -105,6 +105,7 @@ host project has to have:
 - enabled `container.googleapis.com`, `compute.googleapis.com` and
   `servicenetworking.googleapis.com` in the host project
 - created the private services access connection above in the host project
+  (needs `roles/compute.networkAdmin` there, or Owner/Editor)
 - decided how GKE gets firewall rules for load balancers (nginx ingress is
   one). GKE creates them in the host project only if its service agent is
   allowed to; otherwise it reports the rules it needs as events
