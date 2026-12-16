@@ -46,6 +46,9 @@ subnet_cidr   = "10.20.0.0/20" # primary subnet
 pods_cidr     = "10.28.0.0/16" # secondary range for GKE pods
 services_cidr = "10.29.0.0/20" # secondary range for GKE services (ClusterIP)
 
+# Using a VPC you already have (or a Shared VPC) instead? Remove the three
+# CIDRs above and set network = { ... } -- see "Network" in README.md.
+
 # state_bucket_name intentionally left unset -- scripts/init-state-backend.sh
 # defaults to ekai-terraform-state-<env>-<project_id>, which is globally
 # unique on its own (project_id already is) without you needing to pick a
@@ -90,8 +93,25 @@ argocd_namespace = "argocd"
 # argocd_ingress_host intentionally left unset -- defaults to "argocd.<dns_zone>"
 # argocd_admin_password_hashed intentionally omitted -- cicd_provider = "none"
 # generates its own ArgoCD admin password + hash directly (platform submodule).
-acme_email      = "REPLACE_ME"
+acme_email      = "REPLACE_ME" # required for Let's Encrypt (the default) -- a real address; Let's Encrypt sends certificate expiry notices here
 tls_secret_name = "ekai-wildcard-tls"
+
+# Your own certificate instead of Let's Encrypt -- see "TLS certificate" in
+# README.md. It must cover *.<dns_zone> (or every hostname: portal, backend,
+# erd, argocd). acme_email isn't needed then.
+#   From GCP Secret Manager (one secret: certificate, intermediates, key):
+# tls = {
+#   source = "secret_manager"
+#   secret = "ekai-wildcard-tls"
+#   # key_secret     = "ekai-wildcard-tls-key" # key in a secret of its own
+#   # secret_project = "my-certs-project"      # secrets in another project
+# }
+#   From PEM files (paths relative to the repo root):
+# tls = {
+#   source    = "file"
+#   cert_file = "env/customer.crt" # certificate, then intermediate(s)
+#   key_file  = "env/customer.key" # unencrypted private key
+# }
 
 # ─── cicd/ (separate apply) — self-service mode ────────────────────────────────
 # cicd_provider = "none" is the entire point of this file: no Cloud Build, no

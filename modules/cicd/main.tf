@@ -272,7 +272,7 @@ resource "google_secret_manager_secret" "app_secret" {
   # chosen by Google and the secret's metadata is treated as stored in
   # "global", which violates an org's constraints/gcp.resourceLocations
   # policy when it restricts resource locations (e.g. to "us"). Confirmed
-  # live against such an org (Secunetics GCP feedback, 2026-10).
+  # live against such an org.
   replication {
     user_managed {
       replicas {

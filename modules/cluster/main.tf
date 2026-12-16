@@ -1,39 +1,21 @@
-###############################################################################
-# cluster submodule — Main
-# Provisions the GKE cluster, Cloud SQL, Artifact Registry repositories,
-# and the GKE node service account with its required IAM bindings.
-# Reads VPC/subnet names from the bootstrap submodule (wired by the root
-# module — see ../../main.tf — instead of a `data "terraform_remote_state"
-# "bootstrap"` read against bootstrap's own state, since this is now one
-# apply/one state).
-###############################################################################
-
 data "google_project" "current" {
   project_id = var.project_id
 }
 
 locals {
-  # Cloud Build default SA — <project-number>@cloudbuild.gserviceaccount.com
   _cloudbuild_sa = var.cloudbuild_sa_email != "" ? var.cloudbuild_sa_email : "${data.google_project.current.number}@cloudbuild.gserviceaccount.com"
 
   self_service = var.cicd_provider == "none"
 
-  # GCP caps service-account IDs at 30 chars. "${cluster_name}-node-sa" fits
-  # for every env name in this repo today (cluster_name = "ekai-<env>-gke"
-  # leaves 13 chars of budget for env), so the common case is untouched --
-  # changing this formula unconditionally would force every existing
-  # deployment's node SA (ours included) to be destroyed and recreated for
-  # no reason. Only a descriptive env name long enough to blow the 30-char
-  # cap falls back to a truncated-name + hash form, which stays unique
-  # across different long cluster_names instead of silently colliding.
+  # GCP caps service-account IDs at 30 chars. Only a name past that falls
+  # back to a truncated name + hash, so existing node SAs keep their IDs
+  # instead of being recreated.
   _gke_node_sa_id_wanted = "${var.cluster_name}-node-sa"
   gke_node_sa_id         = length(local._gke_node_sa_id_wanted) <= 30 ? local._gke_node_sa_id_wanted : "${substr(var.cluster_name, 0, 20)}-${substr(md5(var.cluster_name), 0, 8)}"
 }
 
-###############################################################################
-# GKE node service account
-# A dedicated SA per cluster limits the blast radius if a node is compromised.
-###############################################################################
+# A dedicated node SA per cluster limits the blast radius if a node is
+# compromised.
 
 resource "google_service_account" "gke_node" {
   project      = var.project_id
@@ -41,10 +23,6 @@ resource "google_service_account" "gke_node" {
   display_name = "GKE node SA — ${var.cluster_name}"
   description  = "Attached to all nodes in the ${var.cluster_name} cluster. Managed by Terraform."
 }
-
-###############################################################################
-# IAM — node SA project-level roles
-###############################################################################
 
 resource "google_project_iam_member" "node_artifact_registry_reader" {
   project = var.project_id
@@ -64,10 +42,6 @@ resource "google_project_iam_member" "node_monitoring_metric_writer" {
   member  = "serviceAccount:${google_service_account.gke_node.email}"
 }
 
-###############################################################################
-# GKE cluster
-###############################################################################
-
 module "gke" {
   source = "../gke"
 
@@ -79,6 +53,8 @@ module "gke" {
   subnet_name                 = var.subnet_name
   pods_range_name             = var.pods_range_name
   services_range_name         = var.services_range_name
+  network_project_id          = var.network_project_id
+  network_self_link           = var.network_self_link
   node_machine_type           = var.node_machine_type
   min_nodes                   = var.min_nodes
   max_nodes                   = var.max_nodes
@@ -95,25 +71,14 @@ module "gke" {
   ]
 }
 
-# Wait for the GKE control plane to actually become reliably reachable before
-# the platform submodule's kubernetes/helm/kubectl-backed resources hammer it
-# -- confirmed live: right after google_container_cluster reports ready, the
-# API server can still fail the first wave of real calls (Helm's pre-install
-# OpenAPI schema discovery is a heavy one) with "TLS handshake timeout" for a
-# short window, even though module.gke's outputs (endpoint, ca_certificate)
-# are already known. Non-deterministic -- doesn't reproduce on every apply,
-# which is exactly why it needs a sleep rather than being "probably fine."
-# module.platform's root-level `depends_on = [module.cluster]` (see
-# ../../main.tf) already waits for every resource in this module, including
-# this one, before touching anything Helm/kubectl-based.
+# Right after google_container_cluster reports ready, the API server can
+# still fail the first calls (Helm's OpenAPI discovery) with "TLS handshake
+# timeout" for a short while, not on every apply. module.platform depends on
+# this whole module (../../main.tf), so it waits for this too.
 resource "time_sleep" "wait_for_gke_api_propagation" {
   depends_on      = [module.gke]
   create_duration = "60s"
 }
-
-###############################################################################
-# Cloud SQL (private PostgreSQL)
-###############################################################################
 
 module "cloud_sql" {
   source = "../cloud_sql"
@@ -122,6 +87,8 @@ module "cloud_sql" {
   region                     = var.region
   env                        = var.env
   vpc_name                   = var.vpc_name
+  network_id                 = var.network_id
+  psa_range_name             = var.psa_range_name
   secrets_name               = var.secrets_name
   self_service               = local.self_service
   instance_tier              = var.db_instance_tier
@@ -129,14 +96,9 @@ module "cloud_sql" {
   enable_deletion_protection = var.enable_deletion_protection
 }
 
-###############################################################################
-# Update master secret with platform-derived DB URL
-# After Cloud SQL is created, write DATABASE_URL into the master secret so
-# ESO can sync it to pods at runtime.
-# Mirrors the Azure pattern where the platform layer writes back to Key Vault.
-# Skipped entirely for self_service, which has no master secret -- the cicd
-# module builds this URL directly from module.cloud_sql's own outputs instead.
-###############################################################################
+# Writes DATABASE_URL into the master secret for ESO to sync to the pods.
+# self_service has no master secret: the cicd module builds the URL from
+# module.cloud_sql's outputs instead.
 data "google_secret_manager_secret_version" "master" {
   count      = local.self_service ? 0 : 1
   project    = var.project_id
@@ -162,16 +124,13 @@ resource "google_secret_manager_secret_version" "master_with_db_urls" {
   secret_data = jsonencode(local._updated_master)
 
   lifecycle {
-    # Only update when DB URLs actually change (new SQL IP or creds).
     ignore_changes = []
   }
 
   depends_on = [module.cloud_sql]
 }
 
-###############################################################################
-# Artifact Registry — one repository per entry in var.pipelines
-###############################################################################
+# Artifact Registry: one repository per entry in var.pipelines.
 
 module "artifact_registry" {
   source = "../artifact_registry"

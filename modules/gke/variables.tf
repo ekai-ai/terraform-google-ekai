@@ -84,3 +84,15 @@ variable "enable_filestore_csi_driver" {
   type        = bool
   default     = false
 }
+
+variable "network_project_id" {
+  description = "Set for the client's own VPC: the project it's in (project_id, or a Shared VPC host project). The cluster then joins network_self_link. null: look up vpc_name in project_id."
+  type        = string
+  default     = null
+}
+
+variable "network_self_link" {
+  description = "Self-link of the client's own VPC. Used only with network_project_id."
+  type        = string
+  default     = null
+}

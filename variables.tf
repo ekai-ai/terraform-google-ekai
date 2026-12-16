@@ -1,41 +1,11 @@
-# ──────────────────────────────────────────────────────────────────────────────
-# Root variables — bootstrap + cluster + platform only (the cicd submodule is
-# a separate apply/state at ./cicd/ — see main.tf's file header for why).
-# Union of those 3 layers' variables.tf files from the original multi-state
-# codebase (01-bootstrap, 02-cluster, 03-platform). Variables the cicd
-# submodule needs are declared again in ./cicd/variables.tf — this repo has
-# 2 separate Terraform configs, each reading the SAME env/<env>.tfvars file
-# (exactly like the original 4-layer design, where one tfvars file already
-# served all 4 layers; Terraform simply ignores tfvars keys a given config
-# doesn't declare a variable for).
-#
-# Variables shared across layers with the SAME meaning (project_id, region,
-# env, secrets_name, cicd_provider) are declared ONCE here and passed into
-# every module block that needs them — see main.tf. They are also simply
-# redeclared with the same name/meaning in ./cicd/variables.tf — same tfvars
-# file, separate Terraform config.
-#
-# Variables that existed in a downstream layer ONLY to receive a value already
-# produced by an upstream layer (read via `data "terraform_remote_state"` in
-# the original codebase — e.g. vpc_name/subnet_name/pods_range_name/
-# services_range_name, cluster_name) are NOT declared here. They're wired
-# automatically module-to-module in main.tf instead; there is nothing for a
-# human to set for them. See the comment block in main.tf and in each
-# modules/<layer>/variables.tf for the full list.
-#
-# cicd_provider default changed from the source codebase's "cloud_build" to
-# "none": this repo's examples/self-deploy wrapper and env/customer.tfvars
-# template are specifically for self-service client deployments. Unlike the
-# AWS distribution's port, the modules/cloud_build and modules/github_actions_cicd
-# module directories (and their call sites in modules/cicd/main.tf) are still
-# included byte-for-byte here — cicd_provider = "cloud_build" / "github_actions"
-# remain genuinely functional if you have the master Secret Manager secret and
-# GitHub org those paths expect; "none" is just this repo's shipped default.
-# ──────────────────────────────────────────────────────────────────────────────
+# bootstrap + cluster + platform. ./cicd/variables.tf redeclares the ones the
+# cicd apply needs: both read the same env/<env>.tfvars, and Terraform ignores
+# keys a config doesn't declare. Values one module produces for another
+# (vpc_name, subnet_name, cluster_name, ...) aren't variables: main.tf wires
+# them module to module.
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Shared across layers (also redeclared in ./cicd/variables.tf where cicd
-# needs its own copy — see note above)
+# Shared with the cicd config
 # ═══════════════════════════════════════════════════════════════════════════
 
 variable "project_id" {
@@ -88,18 +58,21 @@ variable "vpc_name" {
 }
 
 variable "subnet_cidr" {
-  description = "Primary CIDR for the private subnet."
+  description = "Primary CIDR for the private subnet. Required unless network.network is set."
   type        = string
+  default     = null
 }
 
 variable "pods_cidr" {
-  description = "Secondary CIDR for GKE pods."
+  description = "Secondary CIDR for GKE pods. Required unless network.network is set."
   type        = string
+  default     = null
 }
 
 variable "services_cidr" {
-  description = "Secondary CIDR for GKE services."
+  description = "Secondary CIDR for GKE services. Required unless network.network is set."
   type        = string
+  default     = null
 }
 
 variable "dns_zone" {
@@ -111,6 +84,73 @@ variable "manage_dns_zone" {
   description = "When true, create the Cloud DNS managed zone; when false, look up an existing zone."
   type        = bool
   default     = true
+}
+
+variable "network" {
+  description = <<-EOT
+    Your own VPC for the cluster, Cloud SQL and Filestore, instead of one
+    created from subnet_cidr/pods_cidr/services_cidr. Empty (the default):
+    the VPC, subnet, Cloud NAT and Cloud SQL's private services access are
+    created here, as on every install so far.
+      network, subnetwork -- the VPC and a subnet of it in `region`.
+      project_id -- the project the VPC is in. Defaults to project_id; a
+        different project makes it a Shared VPC, with that as the host
+        project.
+      pods_range_name, services_range_name -- the subnet's secondary ranges
+        for pods and services. Each node takes a /24 of the pods range.
+      psa_range_name -- optional: the allocated range of the VPC's existing
+        private services access connection to put Cloud SQL and Filestore
+        in. Unset: any of the connection's ranges.
+    The VPC needs a private services access connection and, for the nodes'
+    outbound traffic, Cloud NAT in `region`; none of it is created or
+    changed here. master_ipv4_cidr_block has to be free in the VPC. See
+    "Network" in README.md, including what a Shared VPC needs. These are for
+    a new install: changing them on an existing one recreates the cluster.
+  EOT
+  type = object({
+    project_id          = optional(string)
+    network             = optional(string)
+    subnetwork          = optional(string)
+    pods_range_name     = optional(string)
+    services_range_name = optional(string)
+    psa_range_name      = optional(string)
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition = (var.network.network == null
+      ? alltrue([for v in values(var.network) : v == null])
+      : alltrue([for v in [var.network.subnetwork, var.network.pods_range_name, var.network.services_range_name] : v != null])
+    )
+    error_message = "With network.network, set network.subnetwork, network.pods_range_name and network.services_range_name too. Without it, leave all of network unset."
+  }
+
+  validation {
+    condition = alltrue([
+      for k in ["network", "subnetwork", "pods_range_name", "services_range_name", "psa_range_name"] :
+      var.network[k] == null || can(regex("^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$", var.network[k]))
+    ])
+    error_message = "network.network, subnetwork and the range names are names, not URLs or CIDRs: lowercase letters, digits and hyphens, starting with a letter, up to 63 characters."
+  }
+
+  validation {
+    condition     = var.network.project_id == null || can(regex("^[a-z][-a-z0-9]{4,28}[a-z0-9]$", var.network.project_id))
+    error_message = "network.project_id must be a project ID (like my-host-project), not a project number or name."
+  }
+
+  validation {
+    condition     = var.network.network == null || var.network.pods_range_name != var.network.services_range_name
+    error_message = "network.pods_range_name and network.services_range_name must be two different ranges."
+  }
+
+  validation {
+    condition = (var.network.network == null
+      ? alltrue([for v in [var.subnet_cidr, var.pods_cidr, var.services_cidr] : v != null])
+      : alltrue([for v in [var.subnet_cidr, var.pods_cidr, var.services_cidr] : v == null])
+    )
+    error_message = "subnet_cidr, pods_cidr and services_cidr are the ranges of the VPC created here: set all three, unless network.network is set -- then leave them unset, your subnet's ranges are used."
+  }
 }
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -159,13 +199,6 @@ variable "db_version" {
   default     = "15"
 }
 
-# Previously inferred from `var.env == "prod"` on both the GKE cluster and the
-# Cloud SQL instance -- meant any customer naming their one production env
-# "prod" (the exact example ARCHITECTURE.md gives) could never run
-# `terraform destroy` on either resource, with no override available short of
-# editing Terraform source. An explicit variable, defaulting to false (no env
-# in this repo relies on the old "prod" string today), fixes that without
-# losing the ability to turn real protection on deliberately.
 variable "enable_deletion_protection" {
   description = "Protect the GKE cluster and Cloud SQL instance from accidental `terraform destroy`. Set true once an environment is stable; set back to false before intentionally destroying it."
   type        = bool
@@ -201,9 +234,14 @@ variable "cloudbuild_sa_email" {
 }
 
 variable "master_ipv4_cidr_block" {
-  description = "CIDR for the GKE control plane private endpoint (/28). Must not overlap with VPC or subnet CIDRs. Default: 172.16.0.0/28."
+  description = "CIDR for the GKE control plane private endpoint (/28). Must not overlap any range in the VPC or networks peered with it -- with your own VPC (network.network), pick one that's free there. Default: 172.16.0.0/28."
   type        = string
   default     = "172.16.0.0/28"
+
+  validation {
+    condition     = try(endswith(var.master_ipv4_cidr_block, "/28") && cidrhost(var.master_ipv4_cidr_block, 0) == split("/", var.master_ipv4_cidr_block)[0], false)
+    error_message = "master_ipv4_cidr_block must be a /28 CIDR starting on a /28 boundary, like 172.16.0.0/28 or 172.16.0.16/28."
+  }
 }
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -231,9 +269,69 @@ variable "argocd_ingress_host" {
 }
 
 variable "tls_secret_name" {
-  description = "Name of the K8s TLS Secret used by ArgoCD and other Ingresses (created by cert-manager or pre-provisioned)."
+  description = "Name of the K8s TLS Secret used by ArgoCD and other Ingresses (written by cert-manager or from the certificate tls.source names)."
   type        = string
   default     = "wildcard-tls"
+}
+
+variable "tls" {
+  description = <<-EOT
+    Where the wildcard certificate for *.<dns_zone> comes from.
+      source = "letsencrypt" (default) -- cert-manager issues and renews it
+               through a DNS-01 challenge on the Cloud DNS zone. Needs
+               acme_email.
+      source = "secret_manager" -- the client's certificate in GCP Secret
+               Manager. secret: ID of a secret holding the PEM certificate,
+               its intermediates and the unencrypted private key (or set
+               key_secret to a second secret holding the key).
+               secret_project: the project they're in, when it isn't
+               project_id. ESO re-reads them every hour, so a new secret
+               version reaches the cluster without a redeploy.
+      source = "file" -- PEM content passed in tls_certificate
+               (examples/self-deploy/root reads it from files). The private
+               key is then stored in the Terraform state. Renewing means
+               replacing the files and applying again.
+    "secret_manager" and "file" don't install cert-manager. The certificate
+    must cover *.<dns_zone>, or every hostname this serves (portal, backend,
+    erd, argocd).
+  EOT
+  type = object({
+    source         = optional(string, "letsencrypt")
+    secret         = optional(string)
+    key_secret     = optional(string)
+    secret_project = optional(string)
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = contains(["letsencrypt", "secret_manager", "file"], var.tls.source)
+    error_message = "tls.source must be \"letsencrypt\", \"secret_manager\" or \"file\"."
+  }
+
+  validation {
+    condition = var.tls.source != "secret_manager" || (
+      can(regex("^[A-Za-z0-9_-]{1,255}$", var.tls.secret))
+      && (var.tls.key_secret == null || can(regex("^[A-Za-z0-9_-]{1,255}$", var.tls.key_secret)))
+      && (var.tls.secret_project == null || can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.tls.secret_project)))
+    )
+    error_message = "tls.source = \"secret_manager\" needs tls.secret: the ID of the Secret Manager secret (not its full resource name) holding the PEM certificate and intermediates. tls.key_secret, if set, is a secret ID too, and tls.secret_project a project ID."
+  }
+}
+
+variable "tls_certificate" {
+  description = "PEM content for tls.source = \"file\": the certificate followed by its intermediate certificate(s), and its unencrypted private key. Ignored for other sources."
+  type = object({
+    certificate_pem = string
+    private_key_pem = string
+  })
+  default   = null
+  sensitive = true
+
+  validation {
+    condition     = var.tls.source != "file" || var.tls_certificate != null
+    error_message = "tls.source is \"file\" but tls_certificate isn't set."
+  }
 }
 
 variable "nginx_ingress_chart_version" {
@@ -285,9 +383,14 @@ variable "image_updater_chart_version" {
 }
 
 variable "enable_cert_manager" {
-  description = "Deploy cert-manager for GKE TLS certificate management. Set false if TLS is handled externally."
+  description = "Deprecated -- use tls.source. Left unset, cert-manager runs exactly when tls.source = \"letsencrypt\". false with Let's Encrypt still means what it always did: no cert-manager, and a TLS secret named tls_secret_name provided by hand in argocd, ekai-saas and ingress-nginx. true with another tls.source is an error."
   type        = bool
-  default     = true
+  default     = null
+
+  validation {
+    condition     = var.enable_cert_manager != true || var.tls.source == "letsencrypt"
+    error_message = "enable_cert_manager = true conflicts with tls.source = \"${var.tls.source}\": cert-manager only issues Let's Encrypt certificates. Remove enable_cert_manager (it's deprecated) and keep tls.source."
+  }
 }
 
 variable "cert_manager_sa_id" {
@@ -328,18 +431,15 @@ variable "ecr_namespace" {
 }
 
 variable "acme_email" {
-  description = "Email for Let's Encrypt certificate notifications."
+  description = "Email for Let's Encrypt certificate notifications. Required when tls.source = \"letsencrypt\" (the default), ignored otherwise."
   type        = string
-  default     = "umar@ekai.ai"
+  default     = null
 
-  # customer.tfvars ships this as a loud "REPLACE_ME" placeholder -- without
-  # this check, forgetting to replace it (or deleting the override line
-  # entirely) wasn't caught by Terraform at all; it only surfaced later as
-  # an opaque cert-manager/ACME registration failure, with the customer's
-  # cert silently registered under Ekai's own default email in the latter case.
+  # Each install registers its own ACME account, and customer.tfvars ships a
+  # "REPLACE_ME" placeholder the validation rejects.
   validation {
-    condition     = var.acme_email != "" && var.acme_email != "REPLACE_ME" && can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.acme_email))
-    error_message = "acme_email must be a real email address -- got empty, the literal placeholder \"REPLACE_ME\", or something that doesn't look like an email."
+    condition     = var.tls.source != "letsencrypt" || var.enable_cert_manager == false || (var.acme_email != "" && var.acme_email != "REPLACE_ME" && can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.acme_email)))
+    error_message = "acme_email must be a real email address when tls.source is \"letsencrypt\" (the default) -- got nothing, the literal placeholder \"REPLACE_ME\", or something that doesn't look like an email."
   }
 }
 
@@ -358,28 +458,33 @@ variable "enable_redis_stack" {
 }
 
 variable "redis_namespace" {
-  type    = string
-  default = "redis"
+  description = "Kubernetes namespace where Redis is installed."
+  type        = string
+  default     = "redis"
 }
 
 variable "redis_storage_size" {
-  type    = string
-  default = "10Gi"
+  description = "PVC size for each Redis pod (master and each replica)."
+  type        = string
+  default     = "10Gi"
 }
 
 variable "redis_storage_class" {
-  type    = string
-  default = "standard-rwo"
+  description = "StorageClass for the Redis PVCs."
+  type        = string
+  default     = "standard-rwo"
 }
 
 variable "neo4j_namespace" {
-  type    = string
-  default = "neo4j"
+  description = "Kubernetes namespace where Neo4j is installed."
+  type        = string
+  default     = "neo4j"
 }
 
 variable "neo4j_storage_size" {
-  type    = string
-  default = "20Gi"
+  description = "Size of the Neo4j data volume."
+  type        = string
+  default     = "20Gi"
 }
 
 variable "neo4j_storage_class" {
@@ -389,11 +494,13 @@ variable "neo4j_storage_class" {
 }
 
 variable "neo4j_memory_request" {
-  type    = string
-  default = "2Gi"
+  description = "Memory request for the Neo4j pod."
+  type        = string
+  default     = "2Gi"
 }
 
 variable "neo4j_memory_limit" {
-  type    = string
-  default = "4Gi"
+  description = "Memory limit for the Neo4j pod."
+  type        = string
+  default     = "4Gi"
 }

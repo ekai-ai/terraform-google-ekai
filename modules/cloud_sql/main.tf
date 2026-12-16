@@ -1,36 +1,15 @@
-# ---------------------------------------------------------------------------
-# Module: cloud_sql
-# Provisions a private Cloud SQL PostgreSQL instance with VPC peering,
-# creates databases and users, and reads credentials from Secret Manager.
-# ---------------------------------------------------------------------------
-
-# Provider requirements are in versions.tf
-
-# ---------------------------------------------------------------------------
-# Local helpers
-# ---------------------------------------------------------------------------
-
 locals {
   name_prefix = "${var.env}-cloudsql"
 }
 
-# ---------------------------------------------------------------------------
-# Secret Manager – read the JSON blob that holds all DB passwords.
-# Expected secret format (JSON):
-#   {
-#     "backend_db_password": "..."
-#   }
-# ---------------------------------------------------------------------------
-
-# Skipped entirely for self_service, which generates its own credentials
-# below instead of requiring a pre-existing secret.
+# The secrets_name secret holds {"backend_db_password": "..."}. self_service
+# generates the password instead.
 data "google_secret_manager_secret_version" "db_credentials" {
   count   = var.self_service ? 0 : 1
   project = var.project_id
   secret  = var.secrets_name
 }
 
-# self_service only — no pre-existing secret to read DB credentials from.
 resource "random_password" "backend_db" {
   count   = var.self_service ? 1 : 0
   length  = 24
@@ -44,46 +23,39 @@ locals {
   backend_db_name  = var.self_service ? "ekai_backend" : local.credentials["backend_db_name"]
 }
 
-# ---------------------------------------------------------------------------
-# VPC – look up the existing network
-# ---------------------------------------------------------------------------
-
+# In the client's own VPC (network_id set) the private services access
+# connection is theirs: it's used, never created here. A VPC has one, and
+# creating another would replace the ranges it already has.
 data "google_compute_network" "vpc" {
+  count   = var.network_id == null ? 1 : 0
   project = var.project_id
   name    = var.vpc_name
 }
 
-# ---------------------------------------------------------------------------
-# Private service connection – allocate a global address range for
-# Google-managed services (Cloud SQL, Memorystore, etc.)
-# ---------------------------------------------------------------------------
+locals {
+  network_id = var.network_id == null ? data.google_compute_network.vpc[0].id : var.network_id
+}
 
 resource "google_compute_global_address" "private_service_range" {
+  count         = var.network_id == null ? 1 : 0
   project       = var.project_id
   name          = "${local.name_prefix}-psc-range"
   purpose       = "VPC_PEERING"
   address_type  = "INTERNAL"
   prefix_length = 20
-  network       = data.google_compute_network.vpc.id
+  network       = local.network_id
 }
-
-# ---------------------------------------------------------------------------
-# VPC peering to Google's Service Networking API
-# ---------------------------------------------------------------------------
 
 resource "google_service_networking_connection" "private_vpc_connection" {
-  network                 = data.google_compute_network.vpc.id
+  count                   = var.network_id == null ? 1 : 0
+  network                 = local.network_id
   service                 = "servicenetworking.googleapis.com"
-  reserved_peering_ranges = [google_compute_global_address.private_service_range.name]
-  # ABANDON: GCP holds the peering internally even after Cloud SQL is deleted.
-  # Attempting DELETE causes "Producer services still using this connection".
-  # ABANDON skips the API delete — GCP cleans it up asynchronously.
+  reserved_peering_ranges = [google_compute_global_address.private_service_range[0].name]
+  # GCP holds the peering for a while after Cloud SQL is deleted, and a
+  # DELETE fails with "Producer services still using this connection".
+  # GCP cleans it up asynchronously.
   deletion_policy = "ABANDON"
 }
-
-# ---------------------------------------------------------------------------
-# Cloud SQL instance (PostgreSQL, private IP only)
-# ---------------------------------------------------------------------------
 
 resource "google_sql_database_instance" "postgres" {
   project             = var.project_id
@@ -120,7 +92,8 @@ resource "google_sql_database_instance" "postgres" {
 
     ip_configuration {
       ipv4_enabled                                  = false
-      private_network                               = data.google_compute_network.vpc.id
+      private_network                               = local.network_id
+      allocated_ip_range                            = var.psa_range_name
       enable_private_path_for_google_cloud_services = true
     }
 
@@ -156,26 +129,16 @@ resource "google_sql_database_instance" "postgres" {
   }
 }
 
-# ---------------------------------------------------------------------------
-# Databases
-# ---------------------------------------------------------------------------
-
-# Users created before their database (depends_on below, reversed on the
-# database resources) so destroy runs in the opposite, safe order: database
-# dropped first (taking every object the role owns down with it), then the
-# now-unowned role. The other way around, DROP USER fails with "role ...
-# cannot be dropped because N objects depend on it" -- confirmed live against
-# a real customer-env destroy.
+# Users are created before their database (depends_on on the databases), so
+# destroy drops the database first, with every object the role owns, then
+# the role. The other way around, DROP USER fails with "role ... cannot be
+# dropped because N objects depend on it".
 resource "google_sql_user" "backend_db_user" {
   project  = var.project_id
   instance = google_sql_database_instance.postgres.name
   name     = local.backend_user
   password = local.backend_password
 }
-
-# ---------------------------------------------------------------------------
-# Databases
-# ---------------------------------------------------------------------------
 
 resource "google_sql_database" "backend_db" {
   project   = var.project_id

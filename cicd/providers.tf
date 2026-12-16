@@ -1,39 +1,12 @@
-# ──────────────────────────────────────────────────────────────────────────────
-# cicd providers — required_providers matches the union of what THIS config's
-# own resources + module.cicd's tree actually use (mirrors the original
-# 04-cicd/providers.tf exactly): google, kubernetes, helm, kubectl, argocd,
-# github, time, random.
-#
-# provider "argocd" is THE reason this is a separate apply/state from
-# ../ (bootstrap+cluster+platform) — see ../main.tf's file header. Its
-# `password` is resolved below (local.argocd_admin_password) from a value
-# Terraform already knows before this apply even starts — either the
-# combined root's already-completed state (self-service), or an
-# already-existing master Secret Manager secret (cloud_build/github_actions)
-# — never a same-apply managed resource's computed attribute.
-#
-# local.argocd_admin_password duplicates a couple of lines of logic that also
-# exist inside ../modules/cicd/main.tf (its own `self_service`/`_secret`
-# locals, used there to populate the generated app secret) — that's
-# unavoidable once main.tf's per-service logic lives one level down in a
-# submodule: a submodule's `local` values aren't visible to this directory's
-# own provider configuration. Both reads are plain, side-effect-free data
-# source lookups (Secret Manager / remote state), so reading them twice is
-# harmless — this is the same duplication AWS's cicd/providers.tf accepts for
-# its own (simpler, self-service-only) equivalent.
-#
-# Cluster credentials (endpoint/CA) are still queried directly from the GKE
-# API (`data.google_container_cluster`) rather than via remote state — this
-# is UNCHANGED from the original 04-cicd/providers.tf (a deliberate
-# GCP-specific choice already made by the source codebase, more reliable
-# than a remote state read that could point at a stale/mismatched prefix).
-# Only the cluster's NAME (which cluster to query) comes from the combined
-# root's remote state below, so it can never drift from what that apply
-# actually created.
-# ──────────────────────────────────────────────────────────────────────────────
+# The argocd provider is why this is a separate apply from ../ (see
+# ../main.tf): its password has to be known before this apply starts -- from
+# the combined root's state (self-service) or the master Secret Manager
+# secret -- never from a resource in the same apply. The argocd and github
+# credentials are resolved here, duplicating modules/cicd's locals, because
+# providers can only be configured in the top-level config.
 
 terraform {
-  required_version = ">= 1.5"
+  required_version = ">= 1.9"
   required_providers {
     google = {
       source  = "hashicorp/google"
@@ -75,9 +48,8 @@ provider "google" {
   region  = var.region
 }
 
-# Query GKE cluster directly from GCP API — more reliable than reading from
-# remote state (avoids empty-string from try() if state prefix mismatches).
-# Mirrors how Azure reads AKS credentials from the cluster resource directly.
+# Endpoint and CA from the GKE API rather than remote state, which could point
+# at a mismatched prefix; only the cluster name comes from the combined state.
 data "google_client_config" "default" {}
 
 data "google_container_cluster" "gke" {
@@ -112,9 +84,7 @@ provider "kubectl" {
   load_config_file       = false
 }
 
-# ── ArgoCD admin password — resolved here (not inside modules/cicd) because
-# the provider block below needs it, and provider configuration can only ever
-# live in this top-level config, never in a submodule. ──────────────────────
+# ── ArgoCD admin password ─────────────────────────────────────────────────────
 data "google_secret_manager_secret_version" "master" {
   count   = var.cicd_provider == "none" ? 0 : 1
   project = var.project_id
@@ -129,24 +99,11 @@ locals {
   )
 }
 
-# ArgoCD provider — grpc_web=true because plain gRPC (HTTP/2) does not traverse
-# HTTP/1.1 nginx proxies cleanly. gRPC-Web is HTTP/1.1 compatible and works
-# through the nginx ingress at port 443.
 provider "argocd" {
-  # The workflow step "Get GKE credentials" starts kubectl port-forward to
-  # svc/argocd-server:80 → localhost:8080 before Terraform runs.
-  # Using server_addr instead of port_forward_with_namespace because GCP
-  # token-based k8s auth doesn't support in-provider port-forwarding.
-  #
-  # DELIBERATE — do NOT change this to a real ingress hostname (unlike AWS's
-  # equivalent cicd/providers.tf, which connects to a real ALB DNS name): a
-  # fresh client domain's wildcard cert depends on Cloud DNS being delegated
-  # at the registrar first (an out-of-band, human-timed step Terraform can't
-  # wait for), which would otherwise block ArgoCD auth before the cluster
-  # even has its first Application. Port-forwarding straight to the
-  # Service's ClusterIP sidesteps DNS delegation and cert issuance entirely
-  # for this step. scripts/self-deploy.sh and self-deploy-destroy.sh start
-  # this port-forward before running terraform against ./ (this directory).
+  # A port-forward to svc/argocd-server, which self-deploy.sh and
+  # self-deploy-destroy.sh start before running terraform here. GCP's
+  # token-based auth doesn't support the provider's own port-forwarding, and
+  # an ingress hostname would wait on DNS delegation and the certificate.
   server_addr = "localhost:8080"
   username    = "admin"
   password    = local.argocd_admin_password
@@ -160,9 +117,6 @@ provider "github" {
 }
 
 locals {
-  # local.github_token mirrors modules/cicd/main.tf's own resolution of the
-  # same value (self_service never uses it; non-self-service reads it from
-  # the master Secret Manager secret) — needed here too because provider
-  # "github" can only be configured at this level.
+  # Self-service never uses it.
   github_token = var.cicd_provider == "none" ? "" : jsondecode(data.google_secret_manager_secret_version.master[0].secret_data)["github_token"]
 }

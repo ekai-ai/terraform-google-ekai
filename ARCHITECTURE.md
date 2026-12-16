@@ -122,16 +122,50 @@ modules/
   bootstrap/   # Cloud DNS zone + VPC
   cluster/     # GKE cluster + node pool, Cloud SQL, Artifact Registry
   platform/    # nginx ingress, ESO, Redis, Neo4j, ArgoCD, KEDA, reloader, cert-manager
+  tls_secret/  # your own certificate (tls.source = secret_manager or file) instead of cert-manager
   cicd/        # app secret, ExternalSecret, Workload Identity, ArgoCD Application, DNS records
   <shared low-level modules used by the above>
 env/
-  customer.tfvars   # template — copy and fill in; shared by both applies
+  customer.tfvars   # template — copy and fill in (or write <name>.tfvars.json); shared by both applies
 scripts/
+  preflight.sh              # read-only checks; self-deploy.sh runs it first
   self-deploy.sh            # deployer SA setup + both terraform applies, guided
   self-deploy-destroy.sh    # both terraform destroys + optional cleanup
-  init-state-backend.sh     # creates the GCS state bucket + both backend configs
+  init-state-backend.sh     # creates the GCS state bucket + both backend configs, copies the settings there
   cleanup-gcp-env.sh        # DNS records + state bucket cleanup, used by the above
+  lib/config.sh             # reads env/<name>.tfvars(.json) through `terraform console`
+  lib/checks.sh, lib/gcp.sh # preflight's ✓/⚠/✗ output; the required API list
+  lib/tls.sh                # certificate checks (preflight, and after the deploy)
+tests/
+  *.tftest.hcl              # `terraform init -backend=false && terraform test` — mocked providers, plan only
 ```
+
+The scripts never grep the settings file. `scripts/lib/config.sh` has
+`terraform console` evaluate it against `examples/self-deploy/root`'s
+variables (plus `state_bucket_name` from the cicd config), so a script sees
+the same defaults and validation errors the apply would, in either format.
+Every non-sensitive variable is readable with `cfg_get`; a value derived from
+them (like `pipeline_hosts`) goes in `CFG_DERIVED` there.
+
+## TLS
+
+Whatever `tls.source` is, the result is one `kubernetes.io/tls` secret named
+`tls_secret_name` that reflector copies into `argocd`, `ekai-saas` and
+`ingress-nginx`, where the Ingresses reference it:
+
+- `letsencrypt`: cert-manager's Certificate in `cert-manager` (DNS-01 on the
+  Cloud DNS zone), plus a CronJob that un-sticks stale ACME orders.
+- `secret_manager`: an ExternalSecret in `ekai-tls-sm`. Its template keeps
+  every `CERTIFICATE` block of the secret in order as `tls.crt` and the first
+  unencrypted private key block as `tls.key` (ESO's `filterPEM`). A secret in
+  another project goes through its own ClusterSecretStore, usable only from
+  `ekai-tls-sm`, with ESO granted read on those secrets alone.
+- `file`: a secret Terraform writes in `ekai-tls-file`.
+
+Each source has its own namespace so that switching between them doesn't
+collide with the old secret while it's being deleted (ESO removes its secret
+asynchronously). After a switch, `self-deploy.sh` replaces copies that still
+come from the old source.
 
 ## Scope
 
@@ -166,9 +200,10 @@ table only covers the handful worth a second look. `project_id`/`region`/
 | Variable | Default | What it controls |
 |---|---|---|
 | `vpc_name` | `"vpc"` | Base VPC name (prefixed with `env`) |
-| `subnet_cidr` | — (required) | Primary CIDR for the private subnet |
-| `pods_cidr` | — (required) | Secondary CIDR for GKE pods |
-| `services_cidr` | — (required) | Secondary CIDR for GKE services |
+| `subnet_cidr` | — (required without `network`) | Primary CIDR for the private subnet |
+| `pods_cidr` | — (required without `network`) | Secondary CIDR for GKE pods |
+| `services_cidr` | — (required without `network`) | Secondary CIDR for GKE services |
+| `network` | `{}` → create the VPC | Your own VPC (or a Shared VPC) instead: no VPC, NAT or private services access created. See "Network" in README.md |
 | `dns_zone` | — (required) | Domain this deploys under, e.g. `client1.ekai.ai` |
 | `manage_dns_zone` | `true` | Terraform creates the Cloud DNS zone; `false` to look up an existing one |
 | `state_bucket_name` | — (required) | Globally unique GCS bucket name for Terraform state — created by `scripts/init-state-backend.sh`, outside Terraform |
@@ -183,7 +218,7 @@ table only covers the handful worth a second look. `project_id`/`region`/
 | `k8s_version` | `""` → GKE latest stable | Kubernetes version prefix (e.g. `1.35`) |
 | `db_instance_tier` | `"db-custom-2-7680"` | Cloud SQL machine type |
 | `db_version` | `"15"` | PostgreSQL major version |
-| `master_ipv4_cidr_block` | `"172.16.0.0/28"` | CIDR for the GKE control plane private endpoint — must not overlap the VPC/subnet CIDRs |
+| `master_ipv4_cidr_block` | `"172.16.0.0/28"` | CIDR for the GKE control plane private endpoint — a /28 that must not overlap anything in the VPC or what it peers with |
 | `cloudbuild_sa_email` | `""` → auto-computed | Cloud Build SA email for Artifact Registry writer access |
 | `pipelines` | — (required) | Map of service CI/CD pipeline definitions |
 
@@ -194,7 +229,7 @@ table only covers the handful worth a second look. `project_id`/`region`/
 | `argocd_namespace` | `"argocd"` | ArgoCD's namespace |
 | `argocd_admin_password_hashed` | `""` | Bcrypt hash; ignored for self-service (generated directly instead) |
 | `argocd_ingress_host` | — (required) | ArgoCD's hostname, e.g. `argocd.client1.ekai.ai` |
-| `tls_secret_name` | `"wildcard-tls"` | K8s TLS Secret used by ArgoCD and other Ingresses (cert-manager or pre-provisioned) |
+| `tls_secret_name` | `"wildcard-tls"` | K8s TLS Secret used by ArgoCD and other Ingresses, whichever `tls.source` writes it |
 | `nginx_ingress_chart_version` | `"4.15.1"` | ingress-nginx chart version |
 | `eso_chart_version` | `"0.10.3"` | External Secrets Operator chart version |
 | `argocd_chart_version` | `"10.18.0"` | argo-cd chart version |
@@ -203,9 +238,10 @@ table only covers the handful worth a second look. `project_id`/`region`/
 | `cert_manager_chart_version` | `"v1.14.5"` | cert-manager chart version |
 | `reflector_chart_version` | `"10.0.78"` | emberstack reflector chart version — mirrors the wildcard TLS Secret into other namespaces |
 | `image_updater_chart_version` | `"1.5.0"` | argocd-image-updater chart version |
-| `enable_cert_manager` | `true` | Deploy cert-manager for GKE TLS — set `false` if TLS is handled externally |
+| `tls` | `{ source = "letsencrypt" }` | Wildcard certificate source: `letsencrypt` (cert-manager), `secret_manager` (`secret`, optional `key_secret`, `secret_project`) or `file` (`cert_file`, `key_file` in examples/self-deploy; `tls_certificate` PEM content in the module) |
+| `enable_cert_manager` | `null` | Deprecated — follows `tls.source`. `false` with Let's Encrypt: no cert-manager, TLS secret provided by hand. `true` with another source is an error |
 | `cert_manager_sa_id` | `""` | Service account ID for cert-manager Workload Identity — override per-env in shared projects |
-| `acme_email` | `"umar@ekai.ai"` | Email for Let's Encrypt certificate notifications — **override this** |
+| `acme_email` | `null` | Email for Let's Encrypt certificate notifications — required when `tls.source = "letsencrypt"` |
 | `enable_redis_stack` | `false` | Deploy Redis Stack (Bitnami chart) in-cluster — the app's ERD/KEDA features need it |
 | `redis_namespace` / `redis_storage_size` / `redis_storage_class` | `"redis"` / `"10Gi"` / `"standard-rwo"` | Redis namespace and PVC sizing |
 | `enable_neo4j` | `false` | Deploy Neo4j community edition in-cluster — the app's ERD features need it |

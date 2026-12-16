@@ -1,24 +1,6 @@
-# ──────────────────────────────────────────────────────────────────────────────
-# Root outputs — two audiences:
-#
-#   1. End-state values a client actually wants to see after `terraform apply`
-#      (argocd_url/admin creds, DNS zone info, cluster_name, region).
-#
-#   2. Values ./cicd/'s `data "terraform_remote_state" "combined"` block reads
-#      (artifact_registry_url, backend db creds, cloud_sql_ip,
-#      nginx_ingress_ip, argocd_admin_password_plaintext, redis_credentials,
-#      neo4j_credentials, cluster_secret_store_name) — these exist
-#      here ONLY because ./cicd/ needs them; a human applying this config
-#      alone wouldn't otherwise care. Named to match exactly what the original
-#      cluster/platform layers' outputs were called, so the remote_state read
-#      in ./cicd/main.tf is a direct, traceable rename of
-#      `data.terraform_remote_state.cluster.outputs.X` /
-#      `data.terraform_remote_state.platform.outputs.X` →
-#      `data.terraform_remote_state.combined.outputs.X`.
-#
-# portal_url / argocd_app_name / ekai_namespace moved to ./cicd/outputs.tf —
-# they don't exist until the cicd apply runs (this root doesn't deploy the app).
-# ──────────────────────────────────────────────────────────────────────────────
+# End-state values for whoever applies this, plus the values ./cicd/ reads
+# through terraform_remote_state "combined". portal_url and the other app
+# outputs are in ./cicd/outputs.tf: the app is deployed by that apply.
 
 output "argocd_url" {
   description = "ArgoCD's public URL."
@@ -33,6 +15,16 @@ output "argocd_admin_username" {
 output "tls_secret_name" {
   description = "Name of the wildcard TLS Secret the reflector mirrors into argocd/ekai-saas/minio/ingress-nginx. scripts/self-deploy.sh uses this to confirm the reflected copy actually landed and that the ArgoCD Ingress's TLS secretName wasn't drifted away from it."
   value       = var.tls_secret_name
+}
+
+output "tls_source" {
+  description = "Where the wildcard certificate comes from: letsencrypt, secret_manager or file (the tls.source setting)."
+  value       = var.tls.source
+}
+
+output "tls_source_namespace" {
+  description = "Namespace of the TLS secret reflector copies into argocd, ekai-saas and ingress-nginx (cert-manager's, ekai-tls-sm or ekai-tls-file). Empty with enable_cert_manager = false and Let's Encrypt, where the secret is provided by hand."
+  value       = module.platform.tls_source_namespace
 }
 
 output "argocd_namespace" {
@@ -85,10 +77,6 @@ output "region" {
   description = "GCP region this was deployed into."
   value       = var.region
 }
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Consumed by ./cicd/'s data "terraform_remote_state" "combined" block only
-# ═══════════════════════════════════════════════════════════════════════════
 
 output "artifact_registry_url" {
   description = "Artifact Registry base URL: REGION-docker.pkg.dev/PROJECT. Read by ./cicd/'s Cloud Build/GitHub Actions module inputs and its Artifact Registry image map output."

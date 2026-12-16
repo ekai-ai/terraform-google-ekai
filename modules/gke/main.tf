@@ -1,27 +1,17 @@
-###############################################################################
-# GKE Standard Cluster Module
-# Provider requirements are in versions.tf
-# Variables are in variables.tf — outputs are in outputs.tf
-###############################################################################
-
-###############################################################################
-# Data sources
-###############################################################################
-
+# Not read in the client's own VPC (network_project_id set): the deployer
+# can only read the subnet there, and the subnet names its network
+# (network_self_link).
 data "google_compute_network" "vpc" {
+  count   = var.network_project_id == null ? 1 : 0
   project = var.project_id
   name    = var.vpc_name
 }
 
 data "google_compute_subnetwork" "subnet" {
-  project = var.project_id
+  project = coalesce(var.network_project_id, var.project_id)
   region  = var.region
   name    = var.subnet_name
 }
-
-###############################################################################
-# GKE Cluster
-###############################################################################
 
 resource "google_container_cluster" "main" {
   project             = var.project_id
@@ -29,11 +19,10 @@ resource "google_container_cluster" "main" {
   location            = var.region # regional (not zonal)
   deletion_protection = var.enable_deletion_protection
 
-  # Kubernetes version — empty string = GKE picks latest stable from REGULAR channel
+  # Empty: GKE picks the latest stable version of the REGULAR channel.
   min_master_version = var.k8s_version != "" ? var.k8s_version : null
 
-  # Networking
-  network    = data.google_compute_network.vpc.self_link
+  network    = var.network_project_id == null ? data.google_compute_network.vpc[0].self_link : var.network_self_link
   subnetwork = data.google_compute_subnetwork.subnet.self_link
 
   ip_allocation_policy {
@@ -46,16 +35,13 @@ resource "google_container_cluster" "main" {
   private_cluster_config {
     enable_private_nodes    = true
     enable_private_endpoint = false
-    # Required when enable_private_nodes = true. Must not overlap with
-    # the VPC CIDR or any subnet CIDR. /28 is the minimum GKE allows.
+    # Must not overlap any range in the VPC.
     master_ipv4_cidr_block = var.master_ipv4_cidr_block
   }
 
-  # Remove the default node pool immediately; the custom pool below is used.
   remove_default_node_pool = true
   initial_node_count       = 1
 
-  # Network policy (Calico)
   network_policy {
     enabled  = true
     provider = "CALICO"
@@ -75,16 +61,13 @@ resource "google_container_cluster" "main" {
     }
   }
 
-  # Workload Identity
   workload_identity_config {
     workload_pool = "${var.project_id}.svc.id.goog"
   }
 
-  # Logging & monitoring (managed, GKE defaults)
   logging_service    = "logging.googleapis.com/kubernetes"
   monitoring_service = "monitoring.googleapis.com/kubernetes"
 
-  # Maintenance window — Sunday 04:00 UTC; adjust per environment as needed.
   maintenance_policy {
     recurring_window {
       start_time = "2024-01-01T04:00:00Z"
@@ -105,16 +88,11 @@ resource "google_container_cluster" "main" {
 
   lifecycle {
     ignore_changes = [
-      # Prevents drift when GKE auto-upgrades the master version.
+      # GKE auto-upgrades the master.
       min_master_version,
-      # node_version is managed by the node pool resource below.
     ]
   }
 }
-
-###############################################################################
-# Custom Node Pool
-###############################################################################
 
 resource "google_container_node_pool" "main" {
   project  = var.project_id
@@ -124,13 +102,12 @@ resource "google_container_node_pool" "main" {
 
   version = var.k8s_version != "" ? var.k8s_version : null
 
-  # Autoscaling — one replica of min/max per zone in the region.
+  # min/max are per zone.
   autoscaling {
     min_node_count = var.min_nodes
     max_node_count = var.max_nodes
   }
 
-  # Roll nodes one at a time; keeps the cluster available during upgrades.
   upgrade_settings {
     max_surge       = 1
     max_unavailable = 0
@@ -144,20 +121,17 @@ resource "google_container_node_pool" "main" {
   node_config {
     machine_type = var.node_machine_type
 
-    # Use a dedicated SA per cluster rather than the Compute default SA.
-    # The SA must be created outside this module and passed in via var.node_service_account.
+    # A dedicated SA rather than the Compute default SA.
     service_account = var.node_service_account
 
     oauth_scopes = [
       "https://www.googleapis.com/auth/cloud-platform",
     ]
 
-    # Workload Identity on nodes
     workload_metadata_config {
       mode = "GKE_METADATA"
     }
 
-    # Shielded nodes — recommended for all production workloads.
     shielded_instance_config {
       enable_secure_boot          = true
       enable_integrity_monitoring = true
@@ -181,17 +155,14 @@ resource "google_container_node_pool" "main" {
     ]
 
     metadata = {
-      # Disable legacy IMDS endpoint on nodes.
       disable-legacy-endpoints = "true"
     }
   }
 
   lifecycle {
     ignore_changes = [
-      # GKE auto-upgrade bumps version; Terraform should not revert it.
+      # GKE auto-upgrades nodes; Terraform should not revert it.
       version,
     ]
   }
 }
-
-# Variables are in variables.tf — outputs are in outputs.tf

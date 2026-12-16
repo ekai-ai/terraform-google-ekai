@@ -1,6 +1,5 @@
-# ── nginx ingress LB IP data source ──────────────────────────────────────────
-# Helm naming: release=ingress-nginx, chart=ingress-nginx
-# → controller Service is named `ingress-nginx-controller` in namespace `ingress-nginx`.
+# The Service the ingress-nginx release (release and chart both ingress-nginx)
+# creates.
 data "kubernetes_service" "nginx_ingress" {
   metadata {
     name      = "ingress-nginx-controller"
@@ -67,4 +66,9 @@ output "argocd_admin_password_plaintext" {
 output "erd_filestore_storage_class" {
   description = "Filestore StorageClass for ERD's workspace (empty when enable_erd_filestore = false). The cicd module mounts the workspace as a ReadWriteMany PVC of this class when it is set."
   value       = var.enable_erd_filestore ? kubernetes_storage_class_v1.erd_filestore[0].metadata[0].name : ""
+}
+
+output "tls_source_namespace" {
+  description = "Namespace of the TLS secret reflector copies into argocd, ekai-saas and ingress-nginx: cert-manager's, or modules/tls_secret's for a client certificate. Empty when neither creates it (enable_cert_manager = false with Let's Encrypt: a secret provided by hand)."
+  value       = var.tls_source != "letsencrypt" ? module.tls_secret[0].namespace : (var.enable_cert_manager ? helm_release.cert_manager[0].namespace : "")
 }

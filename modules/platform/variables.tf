@@ -13,13 +13,7 @@ variable "env" {
   type        = string
 }
 
-# ── Formerly read via `data "terraform_remote_state" "cluster"` ─────────────
-# Wired automatically from module.cluster's output by the root module (see
-# ../../main.tf) — nothing to set in tfvars for this. cluster_endpoint /
-# cluster_ca_certificate (the other two values this layer used to read from
-# cluster's remote state) are NOT re-declared here — they were only ever used
-# to configure the kubernetes/helm/kubectl providers, which now live solely
-# at root (see ../../providers.tf); this layer never referenced them directly.
+# ── From module.cluster's outputs (../../main.tf) ─────────────────────────────
 
 variable "cluster_name" {
   description = "GKE cluster name (sourced from the cluster submodule's output) — used by module.eso for its Workload Identity binding."
@@ -119,10 +113,7 @@ variable "cert_manager_sa_id" {
 }
 
 # ── ECR pull auth (optional — GKE pulling images from AWS ECR) ────────────────
-# Enable when the cluster pulls images from AWS ECR instead of (or in addition
-# to) Artifact Registry. Creates a CronJob that refreshes the ECR auth token
-# every 6h (tokens expire after 12h) and writes a docker-registry K8s Secret
-# that pods reference via imagePullSecrets.
+# A CronJob refreshes the ECR token every 6h (tokens expire after 12h).
 variable "enable_ecr_pull_auth" {
   description = "Deploy the ECR pull auth CronJob so GKE can pull images from AWS ECR. Requires ecr_credentials_secret_name, aws_account_id, aws_ecr_region."
   type        = bool
@@ -154,14 +145,52 @@ variable "ecr_namespace" {
 }
 
 variable "acme_email" {
-  description = "Email for Let's Encrypt certificate notifications."
+  description = "Email for Let's Encrypt certificate notifications. Required when cert-manager is enabled, ignored otherwise."
   type        = string
-  default     = "umar@ekai.ai"
+  default     = null
 
   validation {
-    condition     = var.acme_email != "" && var.acme_email != "REPLACE_ME" && can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.acme_email))
-    error_message = "acme_email must be a real email address -- got empty, the literal placeholder \"REPLACE_ME\", or something that doesn't look like an email."
+    condition     = !var.enable_cert_manager || (var.acme_email != "" && var.acme_email != "REPLACE_ME" && can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.acme_email)))
+    error_message = "acme_email must be a real email address when cert-manager is enabled -- got nothing, the literal placeholder \"REPLACE_ME\", or something that doesn't look like an email."
   }
+}
+
+# ── Client certificate (tls.source = "secret_manager" or "file") ─────────────
+variable "tls_source" {
+  description = "Where the wildcard certificate comes from: \"letsencrypt\" (cert-manager, when enable_cert_manager is true), \"secret_manager\" or \"file\" (modules/tls_secret). The root variable tls.source."
+  type        = string
+  default     = "letsencrypt"
+
+  validation {
+    condition     = contains(["letsencrypt", "secret_manager", "file"], var.tls_source)
+    error_message = "tls_source must be \"letsencrypt\", \"secret_manager\" or \"file\"."
+  }
+
+  validation {
+    condition     = var.tls_source == "letsencrypt" || !var.enable_cert_manager
+    error_message = "cert-manager only issues Let's Encrypt certificates: enable_cert_manager must be false when tls_source isn't \"letsencrypt\"."
+  }
+}
+
+variable "tls_secret_manager" {
+  description = "tls_source = \"secret_manager\" only: the Secret Manager secret holding the certificate chain (and the key unless key_secret is set), an optional separate key secret, and the project they're in (defaults to project_id)."
+  type = object({
+    secret         = optional(string)
+    key_secret     = optional(string)
+    secret_project = optional(string)
+  })
+  default  = {}
+  nullable = false
+}
+
+variable "tls_certificate" {
+  description = "tls_source = \"file\" only: PEM certificate (followed by its intermediates) and unencrypted private key."
+  type = object({
+    certificate_pem = string
+    private_key_pem = string
+  })
+  default   = null
+  sensitive = true
 }
 
 # ── Neo4j ─────────────────────────────────────────────────────────────────────
@@ -179,28 +208,33 @@ variable "enable_redis_stack" {
 }
 
 variable "redis_namespace" {
-  type    = string
-  default = "redis"
+  description = "Kubernetes namespace where Redis is installed."
+  type        = string
+  default     = "redis"
 }
 
 variable "redis_storage_size" {
-  type    = string
-  default = "10Gi"
+  description = "PVC size for each Redis pod (master and each replica)."
+  type        = string
+  default     = "10Gi"
 }
 
 variable "redis_storage_class" {
-  type    = string
-  default = "standard-rwo"
+  description = "StorageClass for the Redis PVCs."
+  type        = string
+  default     = "standard-rwo"
 }
 
 variable "neo4j_namespace" {
-  type    = string
-  default = "neo4j"
+  description = "Kubernetes namespace where Neo4j is installed."
+  type        = string
+  default     = "neo4j"
 }
 
 variable "neo4j_storage_size" {
-  type    = string
-  default = "20Gi"
+  description = "Size of the Neo4j data volume."
+  type        = string
+  default     = "20Gi"
 }
 
 variable "neo4j_storage_class" {
@@ -210,13 +244,15 @@ variable "neo4j_storage_class" {
 }
 
 variable "neo4j_memory_request" {
-  type    = string
-  default = "2Gi"
+  description = "Memory request for the Neo4j pod."
+  type        = string
+  default     = "2Gi"
 }
 
 variable "neo4j_memory_limit" {
-  type    = string
-  default = "4Gi"
+  description = "Memory limit for the Neo4j pod."
+  type        = string
+  default     = "4Gi"
 }
 
 # ── ERD Filestore workspace ─────────────────────────────────────────────────
@@ -229,6 +265,18 @@ variable "enable_erd_filestore" {
 variable "vpc_name" {
   description = "VPC that dynamically provisioned Filestore instances attach to. Must be the cluster's VPC, so the nodes can reach the instances. Wired from the bootstrap submodule's output."
   type        = string
+}
+
+variable "filestore_network_id" {
+  description = "The client's own VPC (projects/<project>/global/networks/<name>): Filestore instances then use its private services access connection. null: vpc_name, with a peering per instance."
+  type        = string
+  default     = null
+}
+
+variable "psa_range_name" {
+  description = "With filestore_network_id: the private services access range to put Filestore instances in. null: any of the connection's ranges."
+  type        = string
+  default     = null
 }
 
 variable "reflector_chart_version" {
