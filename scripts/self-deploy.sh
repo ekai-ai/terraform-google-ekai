@@ -33,7 +33,7 @@ for arg in "$@"; do
     *) ARGS+=("$arg") ;;
   esac
 done
-set -- ${ARGS[@]+"${ARGS[@]}"}
+set -- "${ARGS[@]+"${ARGS[@]}"}"
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: $0 [--skip-dns-wait] <ENV>"
