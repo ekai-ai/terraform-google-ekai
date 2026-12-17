@@ -96,8 +96,10 @@ net_ip_int() {
 }
 
 # net_cidrs_overlap <a/n> <b/m>: whether the two ranges share an address.
+# IPv6 ranges (dual-stack subnets, peered routes) never overlap an IPv4 one.
 net_cidrs_overlap() {
   local a=${1%/*} an=${1#*/} b=${2%/*} bn=${2#*/} n mask
+  [[ "$1" != *:* && "$2" != *:* ]] || return 1
   n=$((an < bn ? an : bn))
   mask=$(((0xFFFFFFFF << (32 - n)) & 0xFFFFFFFF))
   [[ $(($(net_ip_int "${a}") & mask)) -eq $(($(net_ip_int "${b}") & mask)) ]]
