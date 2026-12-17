@@ -15,8 +15,10 @@ roles/resourcemanager.projectIamAdmin     # grant the deployer SA its project ro
 roles/storage.admin                       # create/manage the state bucket
 ```
 
-`resourcemanager.projectIamAdmin` is unavoidably project-wide — GCP has no
-way to scope "can grant only these roles."
+`resourcemanager.projectIamAdmin` is project-wide. An IAM condition
+(`modifiedGrantsByRole`) can limit which roles it grants, but that doesn't
+help here: the deployer SA itself gets Project IAM Admin, so it can still
+grant any role.
 
 ## 2. Deployer SA (`ekai-terraform-<env>@<project>.iam.gserviceaccount.com`)
 
