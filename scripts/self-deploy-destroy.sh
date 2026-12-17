@@ -137,9 +137,16 @@ gcloud config set project "${PROJECT_ID}" >/dev/null
 echo
 echo "════════ terraform destroy (cicd) ════════"
 echo "==> Fetching cluster credentials for port-forward..."
-# From the root state: cluster_name is optional in the settings.
+# From the root state: cluster_name is optional in the settings. A re-run
+# after the root destroy has no outputs left, so fall back to how main.tf
+# names it. -json, not -raw: on an empty state Terraform 1.9's -raw prints a
+# warning to stdout and exits 0, and on a state without this output it exits 1.
 terraform -chdir="${REPO_ROOT}/examples/self-deploy/root" init -input=false -reconfigure -backend-config="../../../env/backend-${ENV}.tfbackend" 1>/dev/null
-CLUSTER_NAME=$(terraform -chdir="${REPO_ROOT}/examples/self-deploy/root" output -raw cluster_name)
+CLUSTER_NAME=$(terraform -chdir="${REPO_ROOT}/examples/self-deploy/root" output -json 2>/dev/null | jq -r '.cluster_name.value // empty' 2>/dev/null || true)
+if [[ -z "${CLUSTER_NAME}" ]]; then
+  CLUSTER_NAME=$(cfg_get cluster_name)
+  CLUSTER_NAME="${CLUSTER_NAME:-ekai-$(cfg_get env)-gke}"
+fi
 if gcloud container clusters get-credentials "${CLUSTER_NAME}" --region "${REGION}" --project "${PROJECT_ID}" 2>/dev/null; then
   kubectl port-forward svc/argocd-server -n argocd 8080:80 >/dev/null 2>&1 &
   PF_PID=$!
