@@ -265,7 +265,7 @@ check_tls() {
 check_network() {
   local subnet_json net_json psa_json routers_json policy host enabled num agent
   local master pods services psa_name pods_cidr prefix need max_nodes c peering routes where
-  local role roles fw_ok=false master_ok range name
+  local role roles fw_ok=false master_ok range name cluster_json own_subnet="" own_peering=""
   [[ "${GCLOUD_OK}" == "true" ]] || return 0
   net_load
   master=$(cfg_get master_ipv4_cidr_block)
@@ -319,11 +319,21 @@ check_network() {
   fi
 
   # The control plane range has to be free in the whole VPC, every region,
-  # and in what's peered with it.
+  # and in what's peered with it. Once this env's cluster exists, its own
+  # control plane holds the range: through a gke-<cluster>-<hash>-pe-subnet
+  # subnet (Private Service Connect, today's clusters) or a gke-*-peer
+  # peering (older ones). Those are skipped, so a redeploy doesn't trip on
+  # them. No cluster can exist before the Kubernetes Engine API is enabled,
+  # so describe failing then is fine.
+  if cluster_json=$(gcloud container clusters describe "$(cfg_cluster_name)" --region="${REGION}" --project="${PROJECT_ID}" --format=json 2>/dev/null); then
+    own_subnet=$(jq -r '.controlPlaneEndpointsConfig.ipEndpointsConfig.privateEndpointSubnetwork // .privateClusterConfig.privateEndpointSubnetwork // empty' <<<"${cluster_json}")
+    own_peering=$(jq -r '.privateClusterConfig.peeringName // empty' <<<"${cluster_json}")
+  fi
   c=""
   master_ok=true
   if net_json=$(gcloud compute networks subnets list --network="${NET_NAME}" --project="${NET_PROJECT}" --format=json 2>/dev/null); then
-    c=$(jq -r '.[] | .name as $n | ([.ipCidrRange] + [.secondaryIpRanges[]?.ipCidrRange])[] | "\(.) \($n)"' <<<"${net_json}" \
+    c=$(jq -r --arg own "${own_subnet}" '.[] | select($own == "" or (.selfLink | endswith("/" + $own) | not))
+      | .name as $n | ([.ipCidrRange] + [.secondaryIpRanges[]?.ipCidrRange])[] | "\(.) \($n)"' <<<"${net_json}" \
       | while read -r range name; do if net_cidrs_overlap "${range}" "${master}"; then echo "${name} (${range})"; fi; done | head -1 || true)
     if [[ -n "${c}" ]]; then
       check_fail "master_ipv4_cidr_block ${master} overlaps subnet ${c} -- set a /28 that's free in ${NET_NAME}"
@@ -343,6 +353,7 @@ check_network() {
   fi
   if [[ "${master_ok}" == "true" ]] && peering=$(gcloud compute networks describe "${NET_NAME}" --project="${NET_PROJECT}" --format='value(peerings[].name)' 2>/dev/null); then
     for peering in ${peering//;/ }; do
+      [[ "${peering}" != "${own_peering}" ]] || continue
       routes=$(gcloud compute networks peerings list-routes "${peering}" --network="${NET_NAME}" --region="${NET_REGION}" --direction=INCOMING --project="${NET_PROJECT}" --format='value(destRange,type)' 2>/dev/null \
         | net_peering_route_conflicts "${master}" || true)
       c=$(sed -n 's/^fail //p' <<<"${routes}" | head -1)

@@ -107,6 +107,13 @@ cfg_bool() {
   [[ "$(cfg_get "$1")" == "true" ]]
 }
 
+# cfg_cluster_name: the GKE cluster's name, the way main.tf derives it.
+cfg_cluster_name() {
+  local name
+  name=$(cfg_get cluster_name)
+  echo "${name:-ekai-$(cfg_get env)-gke}"
+}
+
 # cfg_path <key>: a file-path setting (tls.cert_file, tls.key_file) resolved
 # the way examples/self-deploy/root resolves it -- relative to the repo root.
 cfg_path() {
