@@ -1,29 +1,22 @@
 #!/usr/bin/env bash
-# ──────────────────────────────────────────────────────────────────────────────
-# cleanup-gcp-env.sh — GCP environment post-destroy cleanup
+# cleanup-gcp-env.sh — clears the records of a Cloud DNS zone this install
+# created (so the zone can be deleted), deletes the state bucket and local
+# .terraform directories.
 #
 # Usage:  ./scripts/cleanup-gcp-env.sh <ENV> <PROJECT_ID>
 #
-# What it does:
-#   1. Clears all DNS records from the Cloud DNS zone (so zone can be deleted)
-#   2. Deletes the GCS Terraform state bucket
-#   3. Cleans local .terraform directories
-#
 # Run this BEFORE `terraform destroy` (for DNS) or AFTER (for bucket cleanup).
-# Idempotent — safe to run multiple times.
-# ──────────────────────────────────────────────────────────────────────────────
+# Idempotent.
 set -euo pipefail
 
-# Non-interactive gcloud -- see self-deploy.sh's own copy of this for why
-# (a hidden survey prompt or update-check network call can otherwise hang
-# the very first gcloud command with zero output).
+# Non-interactive gcloud: a survey prompt or update check can otherwise hang
+# the first gcloud command with no output.
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# ── Args ──────────────────────────────────────────────────────────────────────
 if [[ $# -lt 2 ]]; then
   echo "Usage: $0 <ENV> <PROJECT_ID>"
   echo "  ENV        — environment name (demo, dev, prod, …)"
@@ -34,24 +27,32 @@ fi
 ENV="$1"
 PROJECT_ID="$2"
 
-# Env value from tfvars — may differ from the ENV argument (the tfvars
-# filename), e.g. env/umar.tfvars containing env = "umar-test". The DNS zone
-# and state bucket were both actually created/named using this value, not
-# necessarily this script's ENV argument -- see init-state-backend.sh.
-TFVARS="${REPO_ROOT}/env/${ENV}.tfvars"
+# shellcheck source=lib/config.sh
+source "${SCRIPT_DIR}/lib/config.sh"
+
+# The zone and bucket are named after the settings' env, which can differ
+# from the file name. Without usable settings: the ENV argument and the
+# default bucket name.
 ENV_PREFIX="${ENV}"
-if [[ -f "${TFVARS}" ]]; then
-  FOUND=$(grep -E '^env[[:space:]]*=' "${TFVARS}" | head -1 | sed 's/^[^"]*"\([^"]*\)".*/\1/' || true)
-  [[ -n "${FOUND}" ]] && ENV_PREFIX="${FOUND}"
+BUCKET_OVERRIDE=""
+MANAGE_DNS_ZONE=""
+CFG_RC=0
+cfg_file_for "${ENV}" >/dev/null 2>&1 || CFG_RC=$?
+if [[ ${CFG_RC} -ne 1 ]]; then
+  if cfg_load "${ENV}"; then
+    FOUND=$(cfg_get env)
+    [[ -n "${FOUND}" ]] && ENV_PREFIX="${FOUND}"
+    BUCKET_OVERRIDE=$(cfg_get state_bucket_name)
+    MANAGE_DNS_ZONE=$(cfg_get manage_dns_zone)
+  else
+    echo "⚠ Using the ENV argument (${ENV}) and the default bucket name instead."
+  fi
 fi
 
 ZONE_NAME="${ENV_PREFIX}-zone"
 
 BUCKET="ekai-terraform-state-${ENV_PREFIX}-${PROJECT_ID}"
-if [[ -f "${TFVARS}" ]]; then
-  BUCKET_OVERRIDE=$(grep -E '^state_bucket_name[[:space:]]*=' "${TFVARS}" | head -1 | sed 's/^[^"]*"\([^"]*\)".*/\1/' || true)
-  [[ -n "${BUCKET_OVERRIDE}" ]] && BUCKET="${BUCKET_OVERRIDE}"
-fi
+[[ -n "${BUCKET_OVERRIDE}" ]] && BUCKET="${BUCKET_OVERRIDE}"
 
 echo "==> Environment : ${ENV}"
 echo "==> Project     : ${PROJECT_ID}"
@@ -59,14 +60,23 @@ echo "==> DNS Zone    : ${ZONE_NAME}"
 echo "==> State bucket: gs://${BUCKET}"
 echo ""
 
-# ── 1. Clear DNS records ──────────────────────────────────────────────────────
 echo "==> Step 1: Clearing DNS records from zone '${ZONE_NAME}'..."
-if gcloud dns managed-zones describe "${ZONE_NAME}" \
-     --project="${PROJECT_ID}" &>/dev/null; then
-
+# Only a zone this install created: with manage_dns_zone = false the zone is
+# yours, and Terraform's destroy already removed the records it made there.
+# Without settings, the zone's managed=terraform label tells.
+ZONE_LABEL=""
+ZONE_FOUND=false
+if ZONE_LABEL=$(gcloud dns managed-zones describe "${ZONE_NAME}" \
+     --project="${PROJECT_ID}" --format='value(labels.managed)' 2>/dev/null); then
+  ZONE_FOUND=true
+fi
+if [[ "${ZONE_FOUND}" == "true" && ( "${MANAGE_DNS_ZONE}" == "false" || "${ZONE_LABEL}" != "terraform" ) ]]; then
+  echo "==> Zone '${ZONE_NAME}' wasn't created by this install (manage_dns_zone = false, or no"
+  echo "    managed=terraform label) -- leaving its records alone."
+elif [[ "${ZONE_FOUND}" == "true" ]]; then
   # Delete all records except SOA and NS (auto-removed with the zone)
   DELETED=0
-  while IFS=',' read -r name rtype ttl; do
+  while IFS=',' read -r name rtype _; do
     [[ -z "$name" ]] && continue
     echo "    Deleting: ${name} ${rtype}"
     gcloud dns record-sets delete "${name}" \
@@ -86,19 +96,12 @@ else
 fi
 echo ""
 
-# ── 2. Delete GCS state bucket ────────────────────────────────────────────────
 echo "==> Step 2: Deleting GCS state bucket gs://${BUCKET}..."
 if gcloud storage buckets describe "gs://${BUCKET}" \
      --project="${PROJECT_ID}" &>/dev/null; then
-  # init-state-backend.sh enables object versioning on this bucket, and
-  # Terraform rewrites default.tfstate on every init/apply/destroy -- so
-  # noncurrent versions are guaranteed to exist by the time we get here.
-  # `rm -r gs://bucket/**` only deletes LIVE versions, leaving noncurrent
-  # ones behind; `buckets delete` then fails "bucket not empty" under
-  # set -e. `rm --recursive gs://bucket` (bucket path, no wildcard) deletes
-  # every version AND the bucket itself in one call -- confirmed via
-  # `gcloud storage rm --help`: "If the path is set to a bucket ... the
-  # bucket is also deleted. This option implies the --all-versions option."
+  # The bucket is versioned. `rm --recursive gs://bucket` (no wildcard)
+  # deletes every version and the bucket itself; `gs://bucket/**` would leave
+  # the noncurrent versions and `buckets delete` would fail.
   gcloud storage rm --recursive "gs://${BUCKET}" \
     --project="${PROJECT_ID}"
   echo "==> Bucket gs://${BUCKET} deleted."
@@ -107,7 +110,6 @@ else
 fi
 echo ""
 
-# ── 3. Clean local Terraform state ───────────────────────────────────────────
 echo "==> Step 3: Cleaning local .terraform directories..."
 find "${REPO_ROOT}" -name ".terraform" -type d -exec rm -rf {} + 2>/dev/null || true
 find "${REPO_ROOT}" -name "*.tfplan" -delete 2>/dev/null || true

@@ -1,11 +1,3 @@
-###############################################################################
-# cluster submodule — Variables
-###############################################################################
-
-# ---------------------------------------------------------------------------
-# Core identity
-# ---------------------------------------------------------------------------
-
 variable "project_id" {
   description = "GCP project ID that owns all resources in this layer."
   type        = string
@@ -22,9 +14,7 @@ variable "env" {
 }
 
 # ---------------------------------------------------------------------------
-# Formerly read via `data "terraform_remote_state" "bootstrap"` ─────────────
-# Wired automatically from module.bootstrap's outputs by the root module
-# (see ../../main.tf) — nothing to set in tfvars for these.
+# From module.bootstrap's outputs (../../main.tf)
 # ---------------------------------------------------------------------------
 
 variable "vpc_name" {
@@ -45,6 +35,32 @@ variable "pods_range_name" {
 variable "services_range_name" {
   description = "Secondary IP range name for GKE services (sourced from the bootstrap submodule's output)."
   type        = string
+}
+
+# The client's own VPC (network.network at the root) -- all null when the
+# bootstrap submodule creates the VPC.
+variable "network_project_id" {
+  description = "Project the client's VPC is in (a Shared VPC host project, or project_id). null: project_id."
+  type        = string
+  default     = null
+}
+
+variable "network_self_link" {
+  description = "Self-link of the client's VPC. null: the VPC is vpc_name in project_id."
+  type        = string
+  default     = null
+}
+
+variable "network_id" {
+  description = "ID of the client's VPC (projects/<project>/global/networks/<name>). null: the VPC is vpc_name in project_id, and Cloud SQL's private services access is created here."
+  type        = string
+  default     = null
+}
+
+variable "psa_range_name" {
+  description = "Range of the client's private services access connection for Cloud SQL. null: any of its ranges."
+  type        = string
+  default     = null
 }
 
 # ---------------------------------------------------------------------------

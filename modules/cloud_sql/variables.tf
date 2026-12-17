@@ -47,3 +47,15 @@ variable "enable_deletion_protection" {
   type        = bool
   default     = false
 }
+
+variable "network_id" {
+  description = "The client's own VPC (projects/<project>/global/networks/<name>), whose existing private services access connection Cloud SQL uses. null: look up vpc_name and create the connection."
+  type        = string
+  default     = null
+}
+
+variable "psa_range_name" {
+  description = "Allocated range of the client's private services access connection to put Cloud SQL in. null: any of the connection's ranges."
+  type        = string
+  default     = null
+}

@@ -1,41 +1,24 @@
 #!/usr/bin/env bash
-# ──────────────────────────────────────────────────────────────────────────────
-# self-deploy-destroy.sh  —  tear down what self-deploy.sh created
+# self-deploy-destroy.sh — tear down what self-deploy.sh created
 #
 # Usage:  ./scripts/self-deploy-destroy.sh <ENV>
 #
-# The repo root and cicd/ are reusable Terraform modules (no backend block
-# of their own — see providers.tf / cicd/providers.tf); the actual
-# state-holding root configs that apply/destroy them live at
-# examples/self-deploy/{root,cicd} (down from the original 4 layers, but not
-# all the way to 1 — see cicd/main.tf's file header for why the cicd apply
-# has to stay separate from root's). Destroy runs in reverse dependency order:
-#   1. terraform destroy in examples/self-deploy/cicd FIRST — it depends on
-#      the root config's cluster/ArgoCD still being live (its kubernetes/
-#      kubectl/argocd providers need a real API server + running ArgoCD to
-#      clean up ExternalSecrets/the ArgoCD Application against), same as the
-#      original script destroyed 04-cicd before 03-platform/02-cluster.
-#   2. terraform destroy in examples/self-deploy/root (bootstrap+cluster+
-#      platform, combined) — Terraform sequences this internally in reverse
-#      dependency order (platform, then cluster, then bootstrap — see
-#      main.tf's module depends_on chain), with one defensive retry (Cloud
-#      SQL + VPC peering teardown timing isn't fully guaranteed even with the
-#      service networking connection's deletion_policy = "ABANDON") — the
-#      same retry structure the original script applied to its final
-#      01-bootstrap destroy.
-#   3. optional: delete the GCS state bucket + DNS records (cleanup-gcp-env.sh)
-#   4. optional: delete the deployer Service Account + its key
+# Destroys in reverse order:
+#   1. examples/self-deploy/cicd first: its providers need the cluster and
+#      ArgoCD still running.
+#   2. examples/self-deploy/root, retried once (Cloud SQL/VPC peering
+#      teardown isn't always clean first time), then the grants self-deploy.sh
+#      made outside the project.
+#   3. optional: the GCS state bucket and DNS records (cleanup-gcp-env.sh).
+#   4. optional: the deployer Service Account and its key.
 #
-# Each destructive stage has its own confirmation — say no to any of them and
-# the rest still runs. Safe to re-run if it fails partway.
+# Each destructive stage asks first. Safe to re-run if it fails partway.
 #
 # Requires: gcloud, kubectl, terraform, jq, curl.
-# ──────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-# Non-interactive gcloud -- see self-deploy.sh's own copy of this for why
-# (a hidden survey prompt or update-check network call can otherwise hang
-# the very first gcloud command with zero output).
+# Non-interactive gcloud: a survey prompt or update check can otherwise hang
+# the first gcloud command with no output.
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK=1
 
@@ -47,38 +30,45 @@ if [[ $# -lt 1 ]]; then
   exit 1
 fi
 ENV="$1"
-TFVARS="${REPO_ROOT}/env/${ENV}.tfvars"
-
-if [[ ! -f "${TFVARS}" ]]; then
-  echo "==> ${TFVARS} not found -- attempting to recover it from Terraform state."
-  read -rp "GCP project ID this env was deployed into: " RECOVER_PROJECT_ID </dev/tty
-  if [[ -z "${RECOVER_PROJECT_ID}" ]]; then
-    echo "ERROR: project ID is required to recover ${TFVARS}."
-    exit 1
-  fi
-  "${SCRIPT_DIR}/recover-tfvars.sh" "${ENV}" "${RECOVER_PROJECT_ID}"
-  if [[ ! -f "${TFVARS}" ]]; then
-    echo "ERROR: recovery failed -- ${TFVARS} still doesn't exist."
-    exit 1
-  fi
-  echo
-  echo "⚠ Recovered ${TFVARS} from state. Its values weren't verified against a"
-  echo "  plan first (see recover-tfvars.sh's own note on why that matters) --"
-  echo "  proceeding anyway since this is a destroy, not an apply."
-  echo
-fi
 
 for bin in gcloud kubectl terraform jq curl; do
   command -v "$bin" >/dev/null 2>&1 || { echo "ERROR: '$bin' is required but not installed."; exit 1; }
 done
 
-PROJECT_ID=$(grep -E '^project_id[[:space:]]*=' "${TFVARS}" | head -1 | sed 's/^[^"]*"\([^"]*\)".*/\1/')
-REGION=$(grep -E '^region[[:space:]]*=' "${TFVARS}" | head -1 | sed 's/^[^"]*"\([^"]*\)".*/\1/')
-[[ -z "${PROJECT_ID}" || -z "${REGION}" ]] && { echo "ERROR: could not read project_id/region from ${TFVARS}"; exit 1; }
-# CLUSTER_NAME is read from `terraform output` below, not grepped from
-# tfvars -- cluster_name is optional there (defaults to "ekai-<env>-gke"),
-# and grepping a tfvars key that isn't present would return empty under
-# set -e/pipefail's error checking anyway.
+# shellcheck source=lib/config.sh
+source "${SCRIPT_DIR}/lib/config.sh"
+# shellcheck source=lib/network.sh
+source "${SCRIPT_DIR}/lib/network.sh"
+
+# Restore only when there are no settings at all, in either format (exit 1;
+# exit 2 means both exist, which cfg_load reports below).
+CFG_RC=0
+cfg_file_for "${ENV}" >/dev/null 2>&1 || CFG_RC=$?
+if [[ ${CFG_RC} -eq 1 ]]; then
+  echo "==> No settings for ${ENV} in env/ -- restoring the copy kept in its state bucket."
+  read -rp "GCP project ID this env was deployed into: " RESTORE_PROJECT_ID </dev/tty
+  if [[ -z "${RESTORE_PROJECT_ID}" ]]; then
+    echo "ERROR: the project ID is needed to find the state bucket."
+    exit 1
+  fi
+  if RESTORE_BUCKET=$(cfg_find_bucket "${ENV}" "${RESTORE_PROJECT_ID}"); then
+    echo "==> State bucket: gs://${RESTORE_BUCKET}"
+  else
+    echo "Couldn't tell which state bucket is this env's. It's state_bucket_name if the"
+    echo "settings set it, else ekai-terraform-state-<the settings' env>-${RESTORE_PROJECT_ID}."
+    read -rp "State bucket: " RESTORE_BUCKET </dev/tty
+    [[ -n "${RESTORE_BUCKET}" ]] || { echo "ERROR: the state bucket is needed to restore the settings."; exit 1; }
+  fi
+  cfg_restore "${ENV}" "${RESTORE_BUCKET}" || exit 1
+  echo "✓ Restored $(basename "${CFG_FILE}") and the backend files."
+  echo
+fi
+
+cfg_load "${ENV}" || exit 1
+PROJECT_ID=$(cfg_get project_id)
+REGION=$(cfg_get region)
+[[ -z "${PROJECT_ID}" || -z "${REGION}" ]] && { echo "ERROR: could not read project_id/region from ${CFG_FILE}"; exit 1; }
+net_load
 
 echo "════════════════════════════════════════════════════════════════"
 echo " Ekai GCP self-deploy DESTROY — environment: ${ENV} (project: ${PROJECT_ID})"
@@ -93,22 +83,18 @@ if [[ "${CONFIRM_ENV}" != "${ENV}" ]]; then
   exit 1
 fi
 
-# ── Deployer identity — reuse self-deploy.sh's key if present, else mint one.
-# Unlike AWS's EKS (authentication_mode = CONFIG_MAP grants cluster access
-# ONLY to the creating identity), GKE grants kubectl access to ANY principal
-# holding roles/container.admin on the project — so reusing the existing key
-# is safe as long as the deployer SA itself still exists with its roles
-# intact (self-deploy.sh granted them).
+# Reuse self-deploy.sh's key if present, else mint one. GKE grants kubectl
+# access to any principal with roles/container.admin, so any key of the
+# deployer SA works.
 SA_NAME="ekai-terraform-${ENV}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 OUT_DIR="${REPO_ROOT}/.self-deploy"
 KEY_FILE="${OUT_DIR}/${ENV}-deployer-key.json"
 
-# IAM's describe API is eventually consistent -- if this runs right after
-# self-deploy.sh created the SA, a single describe can still say "not found"
-# even though the SA exists. Retry before treating it as a real failure.
+# IAM is eventually consistent: right after self-deploy.sh created the SA,
+# describe can still say "not found".
 SA_FOUND=false
-for i in $(seq 1 20); do
+for _ in $(seq 1 20); do
   if gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
     SA_FOUND=true
     break
@@ -128,18 +114,11 @@ if [[ ! -f "${KEY_FILE}" ]]; then
   chmod 600 "${KEY_FILE}"
 fi
 
-# Captured before anything switches it -- see the cleanup_all trap below for why.
 ORIGINAL_ACCOUNT=$(gcloud config get-value account 2>/dev/null)
 
-# One combined trap, armed BEFORE either identity-switching command below,
-# not after -- if `gcloud config set project` itself failed in that narrow
-# window under set -e, the old ordering exited with the trap never
-# registered, leaving gcloud silently stuck on the narrowly-scoped deployer
-# SA for every future gcloud command, including the next run of this same
-# script. gcloud auth activate-service-account persists across separate
-# invocations (unlike AWS's env-var credentials, which reset per shell).
-# Killing an already-exited PF_PID is harmless, so this stays safe to leave
-# armed even once the port-forward is no longer needed.
+# Armed before the identity switch: activate-service-account persists across
+# gcloud invocations, so a failure in between would leave gcloud stuck on the
+# deployer SA for every later command.
 PF_PID=""
 cleanup_all() {
   [[ -n "${PF_PID}" ]] && kill "${PF_PID}" >/dev/null 2>&1
@@ -155,26 +134,22 @@ echo "==> Activating deployer identity..."
 gcloud auth activate-service-account "${SA_EMAIL}" --key-file="${KEY_FILE}"
 gcloud config set project "${PROJECT_ID}" >/dev/null
 
-# ── 1. Terraform destroy — examples/self-deploy/cicd FIRST ───────────────────
-# Must run while the root config's cluster/ArgoCD are still live — cicd's
-# kubernetes/kubectl/argocd providers (port-forwarded to ArgoCD's Service,
-# and the GKE cluster queried live — see cicd/providers.tf) need a real API
-# server and a running ArgoCD to clean up ExternalSecrets/the ArgoCD
-# Application against.
 echo
 echo "════════ terraform destroy (cicd) ════════"
 echo "==> Fetching cluster credentials for port-forward..."
-# Read the actual cluster name from the still-intact root state (nothing
-# has been destroyed yet at this point) instead of grepping tfvars, since
-# cluster_name is optional there.
+# From the root state: cluster_name is optional in the settings. A re-run
+# after the root destroy has no outputs left, so fall back to how main.tf
+# names it. -json, not -raw: on an empty state Terraform 1.9's -raw prints a
+# warning to stdout and exits 0, and on a state without this output it exits 1.
 terraform -chdir="${REPO_ROOT}/examples/self-deploy/root" init -input=false -reconfigure -backend-config="../../../env/backend-${ENV}.tfbackend" 1>/dev/null
-CLUSTER_NAME=$(terraform -chdir="${REPO_ROOT}/examples/self-deploy/root" output -raw cluster_name)
+CLUSTER_NAME=$(terraform -chdir="${REPO_ROOT}/examples/self-deploy/root" output -json 2>/dev/null | jq -r '.cluster_name.value // empty' 2>/dev/null || true)
+[[ -n "${CLUSTER_NAME}" ]] || CLUSTER_NAME=$(cfg_cluster_name)
 if gcloud container clusters get-credentials "${CLUSTER_NAME}" --region "${REGION}" --project "${PROJECT_ID}" 2>/dev/null; then
   kubectl port-forward svc/argocd-server -n argocd 8080:80 >/dev/null 2>&1 &
   PF_PID=$!
 
   echo "==> Waiting for ArgoCD port-forward to be ready..."
-  for i in $(seq 1 20); do
+  for _ in $(seq 1 20); do
     curl -sf http://localhost:8080/healthz >/dev/null 2>&1 && { echo "✓ ArgoCD reachable."; break; }
     sleep 3
   done
@@ -184,16 +159,13 @@ fi
 
 cd "${REPO_ROOT}/examples/self-deploy/cicd"
 terraform init -upgrade -reconfigure -backend-config="../../../env/backend-${ENV}-cicd.tfbackend" 1>/dev/null
-# One-time, idempotent: state written before the kubectl provider moved from
-# the unmaintained gavinbunney/kubectl to its maintained alekc/kubectl fork
-# still names the old provider. A no-op on already-migrated state. Skipped
-# when the state has no resources yet (a new env): state subcommands exit 1
-# with "No state file was found!" there, and set -e would end the script.
+# Older state names gavinbunney/kubectl. Skipped on empty state: state
+# subcommands exit 1 there, which set -e would turn into an exit.
 if [[ -n "$(terraform state list 2>/dev/null)" ]]; then
   terraform state replace-provider -auto-approve \
     registry.terraform.io/gavinbunney/kubectl registry.terraform.io/alekc/kubectl >/dev/null
 fi
-terraform destroy -auto-approve -compact-warnings -var-file="../../../env/${ENV}.tfvars"
+terraform destroy -auto-approve -compact-warnings -var-file="${CFG_FILE}"
 
 if [[ -n "${PF_PID}" ]]; then
   kill "${PF_PID}" >/dev/null 2>&1 || true
@@ -203,38 +175,58 @@ fi
 echo
 echo "✓ cicd destroyed for env=${ENV}."
 
-# ── 2. Terraform destroy — examples/self-deploy/root (bootstrap+cluster+platform)
-# Terraform sequences this internally in reverse dependency order — platform,
-# then cluster, then bootstrap (see main.tf's module depends_on chain) — the
-# same order the original 4-separate-states script used to drive by hand
-# across 03-platform/02-cluster/01-bootstrap (now that cicd is already gone
-# above). One defensive retry, same as the original script's final
-# 01-bootstrap destroy — Cloud SQL + VPC peering teardown timing isn't fully
-# guaranteed even with deletion_policy = "ABANDON".
 echo
 echo "════════ terraform destroy (bootstrap + cluster + platform) ════════"
 cd "${REPO_ROOT}/examples/self-deploy/root"
 terraform init -upgrade -reconfigure -backend-config="../../../env/backend-${ENV}.tfbackend" 1>/dev/null
-# One-time, idempotent: state written before the kubectl provider moved from
-# the unmaintained gavinbunney/kubectl to its maintained alekc/kubectl fork
-# still names the old provider. A no-op on already-migrated state. Skipped
-# when the state has no resources yet (a new env): state subcommands exit 1
-# with "No state file was found!" there, and set -e would end the script.
 if [[ -n "$(terraform state list 2>/dev/null)" ]]; then
   terraform state replace-provider -auto-approve \
     registry.terraform.io/gavinbunney/kubectl registry.terraform.io/alekc/kubectl >/dev/null
 fi
-if ! terraform destroy -auto-approve -compact-warnings -var-file="../../../env/${ENV}.tfvars"; then
+if ! terraform destroy -auto-approve -compact-warnings -var-file="${CFG_FILE}"; then
   echo "First destroy attempt failed — waiting 60s then retrying once..."
   sleep 60
-  terraform refresh -compact-warnings -var-file="../../../env/${ENV}.tfvars" 2>/dev/null || true
-  terraform destroy -auto-approve -compact-warnings -var-file="../../../env/${ENV}.tfvars"
+  terraform refresh -compact-warnings -var-file="${CFG_FILE}" 2>/dev/null || true
+  terraform destroy -auto-approve -compact-warnings -var-file="${CFG_FILE}"
 fi
 
 echo
 echo "✓ Terraform infrastructure destroyed for env=${ENV}."
 
-# ── Optional: GCS state bucket + DNS records ─────────────────────────────────
+# tls.source = "secret_manager" in another project: the destroy above removed
+# ESO's read access to the certificate's secret(s). self-deploy.sh also gave
+# the deployer secretmanager.admin on them, so it can remove that itself.
+if [[ "$(cfg_get tls.source)" == "secret_manager" ]]; then
+  TLS_SECRET_PROJECT=$(cfg_get tls.secret_project)
+  if [[ -n "${TLS_SECRET_PROJECT}" && "${TLS_SECRET_PROJECT}" != "${PROJECT_ID}" ]]; then
+    for TLS_SECRET_ID in "$(cfg_get tls.secret)" "$(cfg_get tls.key_secret)"; do
+      [[ -n "${TLS_SECRET_ID}" ]] || continue
+      if gcloud secrets remove-iam-policy-binding "${TLS_SECRET_ID}" --project="${TLS_SECRET_PROJECT}" \
+        --member="serviceAccount:${SA_EMAIL}" --role=roles/secretmanager.admin --condition=None --quiet >/dev/null 2>&1; then
+        echo "  Removed ${SA_EMAIL}'s access to secret ${TLS_SECRET_ID} in ${TLS_SECRET_PROJECT}."
+      else
+        echo "⚠ Couldn't remove ${SA_EMAIL}'s access to secret ${TLS_SECRET_ID} in ${TLS_SECRET_PROJECT} (already gone?). To check:"
+        echo "    gcloud secrets get-iam-policy ${TLS_SECRET_ID} --project=${TLS_SECRET_PROJECT}"
+      fi
+    done
+  fi
+fi
+
+# Shared VPC: the service agents' grants are never revoked here (see
+# net_agent_grants_report). The deployer SA's subnet grant goes with the SA
+# below.
+NET_GRANTS_FILE="${OUT_DIR}/${ENV}-network-grants"
+if [[ "${NET_SHARED}" == "true" ]]; then
+  echo
+  if [[ -s "${NET_GRANTS_FILE}" ]]; then
+    NET_AGENT_GRANTS=$(sort -u "${NET_GRANTS_FILE}")
+  else
+    echo "==> No record of which Shared VPC grants self-deploy.sh made (${NET_GRANTS_FILE}); some may predate it."
+    NET_AGENT_GRANTS=$(net_grants "${SA_EMAIL}" "$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)' 2>/dev/null || echo '<project_number>')")
+  fi
+  { grep -vF "serviceAccount:${SA_EMAIL} " <<<"${NET_AGENT_GRANTS}" || true; } | net_agent_grants_report "${PROJECT_ID}" "${CLUSTER_NAME}"
+fi
+
 echo
 read -rp "Also delete the GCS state bucket and DNS records? [y/N] " CLEAN_GCP </dev/tty
 if [[ "${CLEAN_GCP}" =~ ^[Yy]$ ]]; then
@@ -243,12 +235,8 @@ else
   echo "Skipped — the env name (${ENV}) is not reusable until this is run, since the state bucket still exists."
 fi
 
-# ── Optional: the deployer Service Account + key ─────────────────────────────
-# Unlike AWS (where the policy documents are separate, reusable objects and
-# only the user + its attachments are removed), GCP granted these 11 roles
-# directly on the PROJECT's IAM policy -- deleting the SA alone leaves all 11
-# as dangling bindings in that policy forever (GCP does not auto-clean them).
-# Remove each binding explicitly first, same role list self-deploy.sh grants.
+# Deleting an SA leaves its project IAM bindings behind, so they're removed
+# first (the roles self-deploy.sh grants).
 echo
 read -rp "Also delete the deployer service account ${SA_EMAIL} and its key? [y/N] " CLEAN_SA </dev/tty
 if [[ "${CLEAN_SA}" =~ ^[Yy]$ ]]; then
@@ -271,11 +259,14 @@ if [[ "${CLEAN_SA}" =~ ^[Yy]$ ]]; then
       --condition=None \
       --quiet >/dev/null 2>&1 || true
   done
-  # GCP reserves a deleted SA's email/ID for ~30 days (soft delete) -- a
-  # same-day self-deploy.sh re-run for this env will fail creating a new SA
-  # with this same name. Print the unique ID now, while it's still visible,
-  # so it can be undeleted (`gcloud iam service-accounts undelete`) instead
-  # of waiting out the window.
+  if [[ -n "${NET_NAME}" ]]; then
+    read -ra REVOKE_CMD <<<"$(net_grant_cmd remove subnet "serviceAccount:${SA_EMAIL}" roles/compute.networkUser)"
+    "${REVOKE_CMD[@]}" --account="${ORIGINAL_ACCOUNT}" --quiet >/dev/null 2>&1 \
+      || echo "  ⚠ Couldn't remove ${SA_EMAIL}'s access to subnet ${NET_SUBNET}; a network admin can: ${REVOKE_CMD[*]}"
+    rm -f "${NET_GRANTS_FILE}"
+  fi
+  # A deleted SA's name stays reserved for ~30 days; the unique ID lets it be
+  # undeleted instead.
   SA_UNIQUE_ID="$(gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" --format='value(uniqueId)' 2>/dev/null || true)"
   gcloud iam service-accounts delete "${SA_EMAIL}" --project="${PROJECT_ID}" --quiet
   rm -f "${KEY_FILE}"

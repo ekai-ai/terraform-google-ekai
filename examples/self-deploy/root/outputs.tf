@@ -1,9 +1,3 @@
-# ──────────────────────────────────────────────────────────────────────────────
-# examples/self-deploy/root/outputs.tf — re-exports every one of
-# ../../../outputs.tf's outputs as module.infra.X. See that file for
-# descriptions of what each value is and who consumes it.
-# ──────────────────────────────────────────────────────────────────────────────
-
 output "argocd_url" {
   description = "ArgoCD's public URL."
   value       = module.infra.argocd_url
@@ -17,6 +11,16 @@ output "argocd_admin_username" {
 output "tls_secret_name" {
   description = "Name of the wildcard TLS Secret the reflector mirrors into argocd/ekai-saas/minio/ingress-nginx."
   value       = module.infra.tls_secret_name
+}
+
+output "tls_source" {
+  description = "Where the wildcard certificate comes from: letsencrypt, secret_manager or file."
+  value       = module.infra.tls_source
+}
+
+output "tls_source_namespace" {
+  description = "Namespace of the TLS secret reflector copies into argocd, ekai-saas and ingress-nginx. scripts/self-deploy.sh waits for the secret there."
+  value       = module.infra.tls_source_namespace
 }
 
 output "argocd_namespace" {

@@ -1,28 +1,14 @@
-# ──────────────────────────────────────────────────────────────────────────────
-# examples/self-deploy/cicd — the actual state-holding root config for the
-# "cicd" module (../../../cicd = the repo's cicd/ directory). This is what
-# scripts/self-deploy.sh runs `terraform init`/`apply` against, AFTER
-# examples/self-deploy/root has already applied — cicd/'s own
-# `data "terraform_remote_state" "combined"` block (inside ../../../cicd/
-# main.tf) reads that apply's state directly, so this config doesn't need to
-# pass any remote-state values itself; the module block below only carries
-# genuine tfvars-driven inputs.
-#
-# required_providers here matches ../../../cicd/providers.tf's exactly — see
-# examples/self-deploy/root/main.tf's header comment for why re-declaring
-# matters even though the cicd module already configures these providers
-# internally.
-# ──────────────────────────────────────────────────────────────────────────────
+# The applied root config for the cicd module, run after
+# examples/self-deploy/root: ../../../cicd reads that apply's outputs through
+# its own terraform_remote_state, so only settings are passed here.
+# required_providers repeats ../../../cicd/providers.tf's versions, as in
+# ../root/main.tf.
 
 terraform {
-  required_version = ">= 1.5"
+  required_version = ">= 1.9"
 
-  # Partial backend config — provide per-environment via -backend-config flag.
-  # Example:
-  #   terraform init -backend-config=../../../env/backend-<env>-cicd.tfbackend
-  #
-  # Second of the 2 states in this repo — see scripts/init-state-backend.sh
-  # (run from the repo root — it writes backend files into env/, not here).
+  # Partial config: terraform init -backend-config=../../../env/backend-<env>-cicd.tfbackend,
+  # written by scripts/init-state-backend.sh.
   backend "gcs" {}
 
   required_providers {

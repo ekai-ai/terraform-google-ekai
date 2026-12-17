@@ -33,4 +33,10 @@ override.tf.json
 # deployments have ended up with real secrets in secret_value_overrides
 # (e.g. EKAI_DEPLOY_TOKEN), which must never land in this public repo.
 env/*.tfvars
+env/*.tfvars.json
 !env/customer.tfvars
+
+# tls.source = "file" certificates and private keys kept next to the settings.
+env/*.pem
+env/*.crt
+env/*.key

@@ -1,40 +1,35 @@
-# ──────────────────────────────────────────────────────────────────────────────
-# Root module — composes 3 of the 4 submodules (bootstrap, cluster, platform)
-# that used to be 3 separate root modules chained via `terraform_remote_state`
-# (plus a 4th, cicd), each with its own GCS backend/state. Now: one apply, one
-# state for these 3; module outputs wire submodule-to-submodule directly
-# instead of remote-state reads.
+# Composes bootstrap, cluster and platform in one apply. cicd is a separate
+# apply (./cicd/): the argocd provider needs the ArgoCD admin password that
+# module.platform generates here, and its password can only come from values
+# known before apply, so cicd reads it via terraform_remote_state.
 #
-# The 4th submodule (cicd) is deliberately NOT included here — it stays a
-# separate apply/state at ./cicd/, reading THIS config's outputs via
-# `data "terraform_remote_state"` (see ./cicd/main.tf). Why: this root's
-# provider "kubernetes"/"helm"/"kubectl" blocks below can safely be configured
-# from module.cluster's own same-apply outputs (cluster_endpoint/
-# cluster_ca_certificate) because GCP's token-based auth (a short-lived OIDC
-# token fetched at plan/apply time via `data.google_client_config`) doesn't
-# need those values to be known any more eagerly than that — the same trick
-# the source codebase's own cluster layer already relied on. The ArgoCD
-# Terraform provider (argoproj-labs/argocd) has no equivalent mechanism: its
-# `password` field is read eagerly, so it can only be set from a value
-# Terraform already knows before apply — i.e. a remote_state read against an
-# already-completed apply, never a same-apply managed-resource attribute
-# (module.platform's freshly-generated argocd_admin_password_plaintext).
-# That's the one boundary where the "single combined apply" simplification
-# genuinely does not work, so it stays split here, mirroring the original
-# 4-layer design for exactly this one seam.
-#
-# Apply order matches the original layer order (bootstrap → cluster →
-# platform); depends_on on each module block enforces it explicitly since
-# Terraform can't always infer full ordering from the module.X.Y references
-# alone (some resources inside a submodule, e.g. the kubernetes/helm/kubectl-
-# backed ones, don't reference upstream outputs directly — they rely on the
-# *provider* configuration at root already pointing at a live cluster).
-# ──────────────────────────────────────────────────────────────────────────────
+# depends_on orders the modules explicitly: the kubernetes/helm/kubectl
+# resources inside them don't reference upstream outputs, they rely on the
+# provider configuration pointing at a live cluster.
 
 locals {
-  # Derived from env unless explicitly overridden -- so a new deployment only
-  # needs to set env, not also remember to keep cluster_name in sync with it.
   cluster_name = coalesce(var.cluster_name, "ekai-${var.env}-gke")
+
+  # cert-manager runs for Let's Encrypt, unless the deprecated
+  # enable_cert_manager = false says a TLS secret is provided by hand.
+  cert_manager_enabled = var.tls.source == "letsencrypt" && var.enable_cert_manager != false
+}
+
+# tls.source = "file": warns, without failing the apply, when the
+# certificate expires within 30 days -- nothing renews a file certificate.
+# Here rather than in modules/tls_secret: a data source inside a module that
+# depends_on others is only read during the apply, and this should show in
+# the plan. Reads only the first certificate in the PEM, the server's.
+data "tls_certificate" "file" {
+  count   = var.tls.source == "file" && nonsensitive(try(trimspace(var.tls_certificate.certificate_pem), "") != "") ? 1 : 0
+  content = var.tls_certificate.certificate_pem
+}
+
+check "tls_certificate_expiry" {
+  assert {
+    condition     = try(timecmp(data.tls_certificate.file[0].certificates[0].not_after, timeadd(plantimestamp(), "720h")) > 0, true)
+    error_message = "The certificate in tls.cert_file expires within 30 days (not after ${try(data.tls_certificate.file[0].certificates[0].not_after, "unknown")}). Replace tls.cert_file and tls.key_file with the renewed certificate and apply again."
+  }
 }
 
 module "bootstrap" {
@@ -49,6 +44,10 @@ module "bootstrap" {
   services_cidr   = var.services_cidr
   dns_zone        = var.dns_zone
   manage_dns_zone = var.manage_dns_zone
+
+  network                = var.network
+  max_nodes              = var.max_nodes
+  master_ipv4_cidr_block = var.master_ipv4_cidr_block
 }
 
 module "cluster" {
@@ -75,11 +74,16 @@ module "cluster" {
   enable_image_cache         = var.enable_image_cache
   image_cache_upstream_url   = var.image_cache_upstream_url
 
-  # formerly `data "terraform_remote_state" "bootstrap"` in the cluster layer's main.tf
   vpc_name            = module.bootstrap.vpc_name
   subnet_name         = module.bootstrap.subnet_name
   pods_range_name     = module.bootstrap.pods_range_name
   services_range_name = module.bootstrap.services_range_name
+
+  # The client's own VPC (network.network): null when bootstrap creates it.
+  network_project_id = module.bootstrap.client_network ? module.bootstrap.network_project_id : null
+  network_self_link  = module.bootstrap.network_self_link
+  network_id         = module.bootstrap.client_network ? module.bootstrap.vpc_id : null
+  psa_range_name     = module.bootstrap.psa_range_name
 }
 
 module "platform" {
@@ -103,14 +107,14 @@ module "platform" {
   cert_manager_chart_version   = var.cert_manager_chart_version
   reflector_chart_version      = var.reflector_chart_version
   image_updater_chart_version  = var.image_updater_chart_version
-  enable_cert_manager          = var.enable_cert_manager
+  enable_cert_manager          = local.cert_manager_enabled
   cert_manager_sa_id           = var.cert_manager_sa_id
   enable_ecr_pull_auth         = var.enable_ecr_pull_auth
   ecr_credentials_secret_name  = var.ecr_credentials_secret_name
   aws_account_id               = var.aws_account_id
   aws_ecr_region               = var.aws_ecr_region
   ecr_namespace                = var.ecr_namespace
-  acme_email                   = var.acme_email
+  acme_email                   = local.cert_manager_enabled ? var.acme_email : null
   enable_neo4j                 = var.enable_neo4j
   enable_redis_stack           = var.enable_redis_stack
   redis_namespace              = var.redis_namespace
@@ -123,7 +127,19 @@ module "platform" {
   neo4j_memory_limit           = var.neo4j_memory_limit
   enable_erd_filestore         = var.enable_erd_filestore
   vpc_name                     = module.bootstrap.vpc_name
+  filestore_network_id         = module.bootstrap.client_network ? module.bootstrap.vpc_id : null
+  psa_range_name               = module.bootstrap.psa_range_name
 
-  # formerly `data "terraform_remote_state" "cluster"` in the platform layer's main.tf
   cluster_name = module.cluster.cluster_name
+
+  # The wildcard certificate (var.tls). Each source gets only its own
+  # settings: secret IDs left in the settings after switching to another
+  # source are ignored, not passed on.
+  tls_source      = var.tls.source
+  tls_certificate = var.tls.source == "file" ? var.tls_certificate : null
+  tls_secret_manager = var.tls.source == "secret_manager" ? {
+    secret         = var.tls.secret
+    key_secret     = var.tls.key_secret
+    secret_project = var.tls.secret_project
+  } : {}
 }
