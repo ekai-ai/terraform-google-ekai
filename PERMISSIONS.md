@@ -51,6 +51,15 @@ for setting a secret's IAM policy, and on a single secret admin allows
 nothing that permission doesn't already (it can grant any role on the
 secret). `self-deploy-destroy.sh` removes it after the destroy.
 
+Also `roles/storage.admin` on the state bucket only (`self-deploy-destroy.sh`
+deletes the bucket itself). Besides the Terraform state, that bucket holds the
+copy of the settings `init-state-backend.sh` (run by `self-deploy.sh`) keeps
+under `<env>/settings/`: the whole settings file, with whatever secrets it has
+(`argocd_admin_password_hashed`, if set), and with `tls.source = "file"` the
+certificate and its private key. Anyone who can read the bucket can read
+those (the state already holds the same values), so keep its access to the
+deployer SA and the people who deploy.
+
 With your own VPC (`network.network`), the first two aren't granted: nothing
 in the network is created. Instead the deployer SA gets
 `roles/compute.networkUser` on your subnet only, which also covers reading it.
