@@ -255,6 +255,13 @@ openssl pkcs12 -in cert.pfx -nokeys -out server.crt   # certificate + chain
 openssl pkcs12 -in cert.pfx -nocerts -nodes -out server.key
 ```
 
+**Switching an existing install from Let's Encrypt** to your own certificate:
+the apply removes cert-manager, but not the certificate it issued (the
+`tls_secret_name` Secret in the `cert-manager` namespace), which reflector
+would keep copying. `self-deploy.sh` deletes it once your certificate is in
+the cluster. Applying the module yourself? Delete it by hand after the apply:
+`kubectl delete secret <tls_secret_name> -n cert-manager`.
+
 `enable_cert_manager` is deprecated. Leave it unset. `false` still means no
 cert-manager and a TLS secret named `tls_secret_name` that you create
 yourself in `argocd`, `ekai-saas` and `ingress-nginx`.

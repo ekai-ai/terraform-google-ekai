@@ -630,6 +630,23 @@ reflected_from_source() {
   [[ "$(kubectl get secret "${TLS_SECRET_NAME}" -n "$1" -o jsonpath='{.metadata.annotations.reflector\.v1\.k8s\.emberstack\.com/reflects}' 2>/dev/null)" == "${TLS_NAMESPACE}/${TLS_SECRET_NAME}" ]]
 }
 if [[ "${CERT_READY}" == "true" ]]; then
+  # A switch away from Let's Encrypt leaves cert-manager's Secret behind
+  # (deleting the Certificate doesn't delete it), still annotated for
+  # reflector to copy, so the old certificate keeps competing for the copies.
+  # Only a Secret cert-manager issued for this env's Certificate is deleted;
+  # reflector then removes its copies.
+  if [[ "${TLS_SOURCE}" != "letsencrypt" ]]; then
+    while IFS= read -r STALE_SECRET; do
+      [[ -n "${STALE_SECRET}" ]] || continue
+      echo "==> Deleting cert-manager/${STALE_SECRET}, the Let's Encrypt certificate from before tls.source = \"${TLS_SOURCE}\"..."
+      kubectl delete secret "${STALE_SECRET}" -n cert-manager --ignore-not-found >/dev/null \
+        || echo "⚠ Couldn't delete it; until it's gone the copies may keep the old certificate: kubectl delete secret ${STALE_SECRET} -n cert-manager"
+    done < <(kubectl get secrets -n cert-manager -o json 2>/dev/null | jq -r --arg cert "${ENV_PREFIX}-wildcard-tls" '.items[]
+      | select(.metadata.annotations["cert-manager.io/certificate-name"] == $cert
+        and .metadata.annotations["reflector.v1.k8s.emberstack.com/reflection-auto-enabled"] == "true")
+      | .metadata.name' 2>/dev/null || true)
+  fi
+
   TLS_COPY_NAMESPACES=("${ARGOCD_NAMESPACE}" ekai-saas ingress-nginx)
   echo "==> Waiting for the certificate's copies in ${TLS_COPY_NAMESPACES[*]}..."
   REFLECTED_READY=false
