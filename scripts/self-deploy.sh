@@ -442,9 +442,14 @@ gcloud container clusters get-credentials "${CLUSTER_NAME}" --region "${REGION}"
 
 kubectl port-forward svc/argocd-server -n argocd 8080:80 >/dev/null 2>&1 &
 PF_PID=$!
-# Replaces the earlier EXIT trap, so it restores the account too.
+# Replaces the earlier EXIT trap, so it restores the account too. Also
+# removes the temp files below that hold secrets, if a failure left them.
+SECRET_TMP=""
 cleanup_pf() {
   kill "${PF_PID}" >/dev/null 2>&1 || true
+  if [[ -n "${SECRET_TMP}" ]]; then
+    rm -rf "${SECRET_TMP}"
+  fi
   if [[ -n "${ORIGINAL_ACCOUNT}" ]]; then
     gcloud config set account "${ORIGINAL_ACCOUNT}" >/dev/null 2>&1 || true
   fi
@@ -481,6 +486,7 @@ remove_legacy_minio_settings() {
 
   echo "==> Removing leftover MinIO settings from the ${name} secret (MinIO is no longer deployed)..."
   secret_file=$(mktemp)
+  SECRET_TMP="${secret_file}"
   chmod 600 "${secret_file}"
   jq -c 'del(.MINIO_ENDPOINT_URL, .MINIO_ACCESS_KEY, .MINIO_SECRET_ACCESS_KEY, .EKAI_BUCKET) | .USE_MINIO = "false"' <<<"${secret_json}" >"${secret_file}"
   if gcloud secrets versions add "${name}" --project="${PROJECT_ID}" --data-file="${secret_file}" >/dev/null; then
@@ -531,6 +537,7 @@ wait_for_client_certificate() {
 
   # Private temp dir: it gets the private key for the key/certificate match.
   tmp=$(mktemp -d)
+  SECRET_TMP="${tmp}"
   chmod 700 "${tmp}"
   kubectl get secret "${TLS_SECRET_NAME}" -n "${TLS_NAMESPACE}" -o jsonpath='{.data.tls\.crt}' | openssl base64 -d -A >"${tmp}/tls.crt"
   kubectl get secret "${TLS_SECRET_NAME}" -n "${TLS_NAMESPACE}" -o jsonpath='{.data.tls\.key}' | openssl base64 -d -A >"${tmp}/tls.key"

@@ -50,6 +50,11 @@ source "${SCRIPT_DIR}/lib/network.sh"
 
 TF_MIN_VERSION="1.9"
 
+# check_tls's temp dir holds your private key: removed however preflight
+# exits, set -e included.
+TLS_TMP=""
+trap '[[ -z "${TLS_TMP}" ]] || rm -rf "${TLS_TMP}"' EXIT
+
 echo "==> Preflight checks for ${ENV}"
 
 # Reading the settings needs terraform and jq.
@@ -205,6 +210,7 @@ check_tls() {
   # shellcheck source=lib/tls.sh
   source "${SCRIPT_DIR}/lib/tls.sh"
   tmp=$(mktemp -d)
+  TLS_TMP="${tmp}"
   chmod 700 "${tmp}"
 
   if [[ "${source}" == "file" ]]; then
