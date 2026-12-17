@@ -554,6 +554,31 @@ wait_for_client_certificate() {
   return 0
 }
 
+# One-time upgrade for installs that predate the image cache. Image Updater
+# used to write <svc>.image.repository (the ECR Public path) into the
+# Application's Helm parameters. It now writes the image name to a value the
+# chart never reads, but the ArgoCD Application ignores changes to its Helm
+# parameters, so the old values stay and keep pods pulling from ECR Public
+# instead of the cache. Removes them. A no-op on fresh installs and once
+# removed. Warns instead of failing the deploy: the app still runs either way.
+remove_legacy_image_repository_params() {
+  local app="$1" params kept
+  if ! params=$(kubectl get application "${app}" -n argocd -o json | jq -c '.spec.source.helm.parameters // []'); then
+    echo "⚠ Could not read the ${app} Application -- skipping the image.repository cleanup."
+    return 0
+  fi
+  kept=$(jq -c '[.[] | select(.name | endswith(".image.repository") | not)]' <<<"${params}")
+  [[ "${kept}" != "${params}" ]] || return 0
+
+  echo "==> Removing Image Updater's old image.repository parameters from ${app}, so pods pull through the image cache..."
+  if kubectl patch application "${app}" -n argocd --type=json \
+    -p="[{\"op\":\"replace\",\"path\":\"/spec/source/helm/parameters\",\"value\":${kept}}]" >/dev/null; then
+    echo "✓ image.repository parameters removed."
+  else
+    echo "⚠ Could not patch the ${app} Application. Remove every Helm parameter whose name ends in .image.repository from it."
+  fi
+}
+
 cd "${REPO_ROOT}/examples/self-deploy/cicd"
 terraform init -upgrade -reconfigure -backend-config="../../../env/backend-${ENV}-cicd.tfbackend"
 if [[ -n "$(terraform state list 2>/dev/null)" ]]; then
@@ -563,6 +588,7 @@ fi
 terraform apply -auto-approve -compact-warnings -var-file="${CFG_FILE}"
 if [[ "${CICD_PROVIDER}" == "none" ]]; then
   remove_legacy_minio_settings "$(terraform output -raw app_secret_name)"
+  remove_legacy_image_repository_params "$(terraform output -raw argocd_app_name)"
 fi
 
 cd "${REPO_ROOT}/examples/self-deploy/root"

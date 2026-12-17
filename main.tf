@@ -71,6 +71,8 @@ module "cluster" {
   cloudbuild_sa_email        = var.cloudbuild_sa_email
   master_ipv4_cidr_block     = var.master_ipv4_cidr_block
   enable_erd_filestore       = var.enable_erd_filestore
+  enable_image_cache         = var.enable_image_cache
+  image_cache_upstream_url   = var.image_cache_upstream_url
 
   vpc_name            = module.bootstrap.vpc_name
   subnet_name         = module.bootstrap.subnet_name
