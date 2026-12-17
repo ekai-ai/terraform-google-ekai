@@ -276,8 +276,13 @@ check_network() {
   where="${NET_NAME} in project ${NET_PROJECT}"
 
   if [[ "${NET_SHARED}" == "true" ]]; then
-    host=$(gcloud compute shared-vpc get-host-project "${PROJECT_ID}" --format='value(name)' 2>/dev/null || true)
-    if [[ "${host}" != "${NET_PROJECT}" ]]; then
+    # Asking needs the Compute Engine API in this project, which on a new
+    # project self-deploy.sh only enables after preflight.
+    if [[ -n "${ENABLED_APIS}" ]] && ! grep -qx compute.googleapis.com <<<"${ENABLED_APIS}"; then
+      check_warn "can't check that ${PROJECT_ID} is a Shared VPC service project of ${NET_PROJECT} until the Compute Engine API is enabled in it (self-deploy.sh enables it). If it isn't, the cluster apply fails; a Shared VPC Admin attaches it: gcloud compute shared-vpc associated-projects add ${PROJECT_ID} --host-project=${NET_PROJECT}"
+    elif ! host=$(gcloud compute shared-vpc get-host-project "${PROJECT_ID}" --format='value(name)' 2>/dev/null); then
+      check_warn "couldn't check that ${PROJECT_ID} is a Shared VPC service project of ${NET_PROJECT} (gcloud compute shared-vpc get-host-project ${PROJECT_ID} failed)"
+    elif [[ "${host}" != "${NET_PROJECT}" ]]; then
       check_fail "project ${PROJECT_ID} isn't a Shared VPC service project of ${NET_PROJECT}${host:+ (its host is ${host})}. A Shared VPC Admin attaches it: gcloud compute shared-vpc associated-projects add ${PROJECT_ID} --host-project=${NET_PROJECT}"
     else
       check_ok "${PROJECT_ID} is a Shared VPC service project of ${NET_PROJECT}"
