@@ -397,7 +397,7 @@ check_network() {
 
   # The nodes have no public addresses: without Cloud NAT (or another route
   # out) they can't pull images.
-  if routers_json=$(gcloud compute routers list --project="${NET_PROJECT}" --filter="region:${NET_REGION}" --format=json 2>/dev/null); then
+  if routers_json=$(gcloud compute routers list --project="${NET_PROJECT}" --regions="${NET_REGION}" --format=json 2>/dev/null); then
     c=$(jq -r --arg net "/projects/${NET_PROJECT}/global/networks/${NET_NAME}" --arg sub "/subnetworks/${NET_SUBNET}" '
       [.[] | select(.network | endswith($net)) | .nats[]?
        | select(.sourceSubnetworkIpRangesToNat != "LIST_OF_SUBNETWORKS" or any(.subnetworks[]?; .name | endswith($sub)))
